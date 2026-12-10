@@ -244,8 +244,10 @@ public final class InputTranslate {
         int fontH = client.font.lineHeight;
         int screenW = client.getWindow().getGuiScaledWidth();
         int screenH = client.getWindow().getGuiScaledHeight();
-        // 气泡按可用宽度自动换行：左右各留 12px 内边距，文字不会贴边框
-        int padX = 12;
+        // 气泡按可用宽度自动换行：左边只留一点，右边多留 12px 防贴边。
+        // 关键是让"文字"对准光标，而不是让整个气泡对准光标，否则左右都加留白后文字会显得散。
+        int padLeft = 4;
+        int padRight = 12;
         int maxTextW = Math.max(60, Math.min(216, screenW - 56));
         List<FormattedCharSequence> wrapped = client.font.split(Component.literal(shown), maxTextW);
         int textW = 0;
@@ -259,11 +261,11 @@ public final class InputTranslate {
         int lines = Math.max(1, client.font.split(Component.literal(before), maxW).size());
         int cursorY = box.getY() + 3 + (lines - 1) * fontH;
 
-        int w = textW + padX * 2;
+        int w = textW + padLeft + padRight;
         int h = wrapped.size() * fontH + 8;
         int gap = Math.max(2, config.inputTranslateGap);
-        // 气泡在光标正上方居中；上方放不下才挪到下方
-        int x = cursorX - w / 2;
+        // 文字中心对准光标；气泡本身右边更宽，左边贴着文字
+        int x = cursorX - textW / 2 - padLeft;
         x = Math.max(8, Math.min(x, screenW - w - 8));
         int y;
         if (config.inputTranslateAbove) {
@@ -279,8 +281,16 @@ public final class InputTranslate {
         }
         y = Math.max(8, Math.min(y, screenH - h - 8));
         g.fill(x, y, x + w, y + h, 0xDD14161C);
-        for (int i = 0; i < wrapped.size(); i++) {
-            g.text(client.font, wrapped.get(i), x + padX, y + 4 + i * fontH, 0xFFFFFFFF);
+        // 气泡里是"要发给服务器的译文"，不能再被屏幕文字翻译钩子翻回中文。
+        // GuiGraphicsExtractor.text(FormattedCharSequence) 在 26.3 会被通用翻译层接管，
+        // 必须用 selfDraw 标记明确跳过（HUD 状态行也是这么做的）。
+        TranslationHelper.beginSelfDraw();
+        try {
+            for (int i = 0; i < wrapped.size(); i++) {
+                g.text(client.font, wrapped.get(i), x + padLeft, y + 4 + i * fontH, 0xFFFFFFFF);
+            }
+        } finally {
+            TranslationHelper.endSelfDraw();
         }
     }
 }

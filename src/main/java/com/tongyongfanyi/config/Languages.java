@@ -102,6 +102,11 @@ public final class Languages {
      * 提示词和缓存键都必须用解析后的值，否则玩家改了游戏语言却还在命中旧译文。
      */
     public static String resolveTarget(String id) {
+        // 旧版输入翻译默认写过 "zh"，语言表里实际是 "zh-CN"；兼容它，
+        // 否则 byId 会回退到 auto，提示词变成“从自动检测到的语言翻译”，模型偶尔原样回中文。
+        if ("zh".equalsIgnoreCase(id)) {
+            return "zh-CN";
+        }
         if (!GAME.id().equals(id)) {
             return id;
         }

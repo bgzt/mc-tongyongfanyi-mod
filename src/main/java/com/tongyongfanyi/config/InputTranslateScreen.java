@@ -111,8 +111,9 @@ public class InputTranslateScreen extends BaseSettingsScreen {
     }
 
     private static int indexOf(List<Languages.Lang> list, String id) {
+        String resolved = Languages.resolveTarget(id);
         for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id().equals(id)) {
+            if (list.get(i).id().equals(resolved)) {
                 return i;
             }
         }
@@ -121,8 +122,9 @@ public class InputTranslateScreen extends BaseSettingsScreen {
 
     private static String langLabel(String id, boolean source) {
         List<Languages.Lang> list = source ? Languages.SOURCES : Languages.TARGETS;
+        String resolved = Languages.resolveTarget(id);
         for (Languages.Lang l : list) {
-            if (l.id().equals(id)) {
+            if (l.id().equals(resolved)) {
                 return l.label();
             }
         }

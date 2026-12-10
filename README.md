@@ -41,7 +41,7 @@
 
 ---
 
-## 安装（v1.5.0 三件套）
+## 安装（v1.5.1 三件套）
 
 > **只用在线 API？只要一个代码包就够了。**
 > 不下载运行时包和模型包，装上代码包后在设置页选「在线 API」，填好地址（OpenAI 兼容格式，如 DeepSeek、MiMo）、API Key 和模型名即可，无需其他任何文件。
@@ -50,8 +50,8 @@
 
 | 包 | 文件 | 版本要求 | 下载 | 是否必需 |
 |---|---|---|---|---|
-| **代码包** | `tongyongfanyi-mc26.2-1.5.0.jar` | Minecraft **26.2** | [Releases v1.5.0](https://github.com/bgzt/mc-tongyongfanyi-mod/releases/tag/v1.5.0) | **必需**（二选一） |
-| **代码包** | `tongyongfanyi-mc26.3-1.5.0.jar` | Minecraft **26.3** | [Releases v1.5.0](https://github.com/bgzt/mc-tongyongfanyi-mod/releases/tag/v1.5.0) | **必需**（二选一） |
+| **代码包** | `tongyongfanyi-mc26.2-1.5.1.jar` | Minecraft **26.2** | [Releases v1.5.1](https://github.com/bgzt/mc-tongyongfanyi-mod/releases/tag/v1.5.1) | **必需**（二选一） |
+| **代码包** | `tongyongfanyi-mc26.3-1.5.1.jar` | Minecraft **26.3** | [Releases v1.5.1](https://github.com/bgzt/mc-tongyongfanyi-mod/releases/tag/v1.5.1) | **必需**（二选一） |
 | **运行时包** | `tongyongfanyi-runtime-windows-x64.zip` | 无要求，跨版本通用 | 同上 | 仅本地 Ollama 模式需要 |
 | **模型包** | `tongyongfanyi-model-*.zip` | 无要求，跨版本通用 | [模型包仓库](https://github.com/bgzt/mc-tongyongfanyi-models/releases) | 仅本地 Ollama 模式需要 |
 
@@ -108,7 +108,7 @@
 | `enabled` / `targetLanguage` | 总开关 / 目标语言 |
 | `translateChatMessages` 等 | 各位置翻译开关 |
 | `inputTranslateEnabled` | 输入翻译总开关（默认 `false`） |
-| `inputTranslateSource` / `inputTranslateTarget` | 输入翻译的源语言（默认 `zh`）与目标语言（默认 `en`） |
+| `inputTranslateSource` / `inputTranslateTarget` | 输入翻译的源语言（默认 `zh-CN`）与目标语言（默认 `en`） |
 | `inputTranslateGlossary` / `inputTranslatePreview` | 词表反查 / 光标旁译文气泡 |
 | `inputTranslateAbove` / `inputTranslateGap` / `inputTranslateWaitMs` | 气泡位置、间距、确认时等待译文的上限（毫秒） |
 | `translateBackend` | 翻译方式：`api`（在线 API）或 `local`（本地 Ollama） |

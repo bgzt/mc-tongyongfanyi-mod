@@ -54,8 +54,8 @@ public class ModConfig {
     // ------------------------------------------------------------------
     /** 输入翻译总开关（默认关；关掉时输入什么就发什么） */
     public boolean inputTranslateEnabled = false;
-    /** 输入翻译的源语言，默认中文；可选 auto 自动检测 */
-    public String inputTranslateSource = "zh";
+    /** 输入翻译的源语言，默认简体中文；可选 auto 自动检测 */
+    public String inputTranslateSource = "zh-CN";
     /** 输入翻译的目标语言，默认英语 */
     public String inputTranslateTarget = "en";
     /** 词表反查：中文命中词表时直接用表里的英文 */
