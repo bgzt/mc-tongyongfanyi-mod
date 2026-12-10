@@ -410,6 +410,12 @@ public class SettingsScreen extends BaseSettingsScreen {
                     }
                 })
                 .bounds(0, 0, FIELD_W, FIELD_H).build());
+        put(Button.builder(I18n.c("button.input_settings"), btn -> {
+                    if (minecraft != null) {
+                        minecraft.setScreenAndShow(new InputTranslateScreen(config, configManager, this));
+                    }
+                })
+                .bounds(0, 0, FIELD_W, FIELD_H).build());
 
         baseY = rowY + (col == 0 ? 0 : ROW_GAP);
     }
@@ -752,7 +758,12 @@ public class SettingsScreen extends BaseSettingsScreen {
             case "sourceLanguage" -> config.sourceLanguage = draft.sourceLanguage;
             case "targetLanguage" -> config.targetLanguage = draft.targetLanguage;
             case "uiLanguage" -> config.uiLanguage = draft.uiLanguage;
-            case "translateBackend" -> config.translateBackend = draft.translateBackend;
+            case "translateBackend" -> {
+                config.translateBackend = draft.translateBackend;
+                // 从「在线 API」切到别的后端（或反过来）时，旧的 401 熔断标记必须清掉：
+                // 否则刚切到 Ollama 的所有请求仍会被短路成术语表兜底，聊天只翻出个别词。
+                com.tongyongfanyi.translate.TranslationManager.clearAuthFailure();
+            }
             case "apiProvider" -> config.apiProvider = draft.apiProvider;
             case "apiProtocol" -> config.apiProtocol = draft.apiProtocol;
             case "apiBaseUrl" -> config.apiBaseUrl = draft.apiBaseUrl;

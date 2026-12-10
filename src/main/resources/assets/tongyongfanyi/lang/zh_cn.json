@@ -181,5 +181,22 @@
   "tip.thinking_slow": "开启思考模式会极大增加翻译时间和延迟。翻译是短句任务，建议保持关闭。",
   "tip.api_threads": "同时发起的翻译请求数。云端开 6~8 比较合适，过高可能触发限流。",
   "tip.backend_mode": "本地模型离线运行、不联网；在线 API 需要密钥，速度取决于服务商。",
-  "tip.api_key_optional": "本机或局域网服务（如 Termux 里的 Ollama、LM Studio）通常不需要密钥，留空即可。"
+  "tip.api_key_optional": "本机或局域网服务（如 Termux 里的 Ollama、LM Studio）通常不需要密钥，留空即可。",
+  "input.title": "输入翻译设置",
+  "section.input_translate": "输入翻译（打字时实时显示译文，发送时替换成译文）",
+  "button.input_settings": "输入翻译设置",
+  "input.enable": "功能开关",
+  "input.source": "源语言",
+  "input.target": "目标语言",
+  "input.glossary": "词表反查（中文直接用表里的英文）",
+  "input.preview": "显示光标旁译文",
+  "input.position": "气泡位置",
+  "input.above": "上方优先",
+  "input.below": "下方优先",
+  "input.gap": "与文字距离",
+  "input.wait": "发送前等待上限",
+  "input.hotkey": "快捷键（开关功能）",
+  "input.hotkey.on": "§a输入翻译已开启",
+  "input.hotkey.off": "§c输入翻译已关闭",
+  "input.waiting": "翻译中…"
 }

@@ -181,5 +181,22 @@
   "tip.thinking_slow": "Activar el razonamiento aumenta mucho el tiempo y la latencia. Para textos cortos, mejor desactivado.",
   "tip.api_threads": "Peticiones de traducción simultáneas. 6-8 va bien para API en la nube; más puede provocar límites.",
   "tip.backend_mode": "El modelo local funciona sin conexión. La API en línea requiere clave y su velocidad depende del proveedor.",
-  "tip.api_key_optional": "Los servicios locales o de red (Ollama en Termux, LM Studio, vLLM…) suelen no necesitar clave; déjala vacía."
+  "tip.api_key_optional": "Los servicios locales o de red (Ollama en Termux, LM Studio, vLLM…) suelen no necesitar clave; déjala vacía.",
+  "input.title": "Input Translation",
+  "section.input_translate": "Input Translation (live preview, translated send)",
+  "button.input_settings": "Input Translation Settings",
+  "input.enable": "Enable",
+  "input.source": "Source language",
+  "input.target": "Target language",
+  "input.glossary": "Glossary reverse lookup",
+  "input.preview": "Show preview near cursor",
+  "input.position": "Preview position",
+  "input.above": "Prefer above",
+  "input.below": "Prefer below",
+  "input.gap": "Text offset",
+  "input.wait": "Max wait before send",
+  "input.hotkey": "Hotkey (toggle feature)",
+  "input.hotkey.on": "§aInput translation on",
+  "input.hotkey.off": "§cInput translation off",
+  "input.waiting": "Translating…"
 }

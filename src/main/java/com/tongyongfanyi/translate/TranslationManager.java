@@ -1331,6 +1331,21 @@ public class TranslationManager {
         translateAsync(text, callback, CAT_HUD);
     }
 
+    /**
+     * 输入翻译专用：按调用方指定的源/目标语言直译。
+     *
+     * <p>不走全局缓存、译后判定、术语占位符那套（那些都是给"看"的译文用的）；
+     * 这里要的是"发出去"的译文，输入什么就翻什么，语言由输入翻译子页面单独配置。
+     */
+    public String translateInput(String text, String source, String target) throws Exception {
+        OllamaNativeTranslator t = translator;
+        if (t == null) {
+            throw new IllegalStateException("翻译服务未就绪");
+        }
+        String out = t.translateFull(text, source, target);
+        return out == null || out.isBlank() ? text : out.trim();
+    }
+
     /** 聊天专用：优先级同样取设置里的「聊天栏」档位 */
     public void translateChatAsync(String text, TranslationCallback callback) {
         submitTranslate(text, callback, queuePriority(CAT_CHAT), true);
@@ -1756,7 +1771,9 @@ public class TranslationManager {
 
         // 在线 API 鉴权失败：地址/模型/密钥有一个对不上，再发请求也只会拿到同样的 401。
         // 整条链路先停掉，显示术语表兜底，等玩家改完 API 配置再恢复（见 clearAuthFailure）。
-        if (authFailedAt > 0) {
+        // 只对**在线 API 后端**生效：玩家改成 Ollama 离线后，这个标志不能继续把本地
+        // 请求也短路掉，否则聊天栏只剩「大厅」这种术语表词条，看起来像整个翻译坏了。
+        if (isApiBackend() && authFailedAt > 0) {
             callback.onResult(localFallback(text));
             return;
         }

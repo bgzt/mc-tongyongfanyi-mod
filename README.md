@@ -1,6 +1,6 @@
 # 通用翻译 Together（tongyongfanyi）
 
-把服务器发来的消息**自动翻译成你选定的语言**的 Minecraft 客户端模组（Fabric，26.2 / 26.3 双版本）。源语言自动检测，**任意语言互译**，默认译成简体中文；只修改客户端显示，**发给服务器的消息一个字节都不动**。最初为 Hypixel SkyBlock 写，其他服务器同样适用。
+把服务器发来的消息**自动翻译成你选定的语言**的 Minecraft 客户端模组（Fabric，26.2 / 26.3 双版本）。源语言自动检测，**任意语言互译**，默认译成简体中文。默认只修改客户端显示、发给服务器的消息一个字节都不动；开启「输入翻译」后，你输入的话会在光标旁显示译文，并按确认时把译文发给服务器。最初为 Hypixel SkyBlock 写，其他服务器同样适用。
 
 1.5.0 起采用**拆分包**架构：代码包按游戏版本分发，运行时包与模型包跨版本通用。
 
@@ -17,10 +17,18 @@
 | 空中悬浮文字 | text display 实体（箱子商店、提示牌一类） |
 | 屏幕标题 | 大标题、副标题、动作栏 |
 | 模组界面文字 | 未汉化模组绘制的界面文字（可关） |
+| 输入框 | 输入翻译（**默认关闭**）：聊天 / 告示牌 / 书与笔 / 铁砧 / 命令方块，光标旁显示译文，按确认发送译文 |
 
 配套能力：本地磁盘缓存、已含目标语言的消息自动跳过、翻译队列优先级（悬停插队）、
 纯 ID / UUID 行自动跳过、术语表（内置 → 远程 → 用户自定义层层覆盖）、
 「检查并更新数据表」手动联网入口。
+
+### 输入翻译（默认关闭）
+
+在设置页 →「其他」→「输入翻译设置」里开启。开启后打字时会在光标旁显示译文气泡，
+按回车/确认时发送译文；译文还没回来最多等待设置里的时间，超时则发送原文。
+源语言、目标语言、词表反查、气泡位置与快捷键都在该子页面里改。
+功能关闭时，输入框行为与以前完全一致（输入什么就发什么）。
 
 ## 两种翻译后端
 
@@ -99,7 +107,11 @@
 |---|---|
 | `enabled` / `targetLanguage` | 总开关 / 目标语言 |
 | `translateChatMessages` 等 | 各位置翻译开关 |
-| `backend` | 翻译方式：在线 API 或本地 Ollama |
+| `inputTranslateEnabled` | 输入翻译总开关（默认 `false`） |
+| `inputTranslateSource` / `inputTranslateTarget` | 输入翻译的源语言（默认 `zh`）与目标语言（默认 `en`） |
+| `inputTranslateGlossary` / `inputTranslatePreview` | 词表反查 / 光标旁译文气泡 |
+| `inputTranslateAbove` / `inputTranslateGap` / `inputTranslateWaitMs` | 气泡位置、间距、确认时等待译文的上限（毫秒） |
+| `translateBackend` | 翻译方式：`api`（在线 API）或 `local`（本地 Ollama） |
 | `apiBaseUrl` / `apiKey` / `apiModel` | 在线 API 三件套（OpenAI 兼容格式） |
 | `apiReasoning` | 思考强度（翻译用 `off` 即可） |
 | `timeoutMs` / `translationThreads` | 超时与线程数（本地 CPU 模型建议放宽超时） |

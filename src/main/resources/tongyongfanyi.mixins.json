@@ -15,7 +15,12 @@
     "SignTextMixin",
     "BookViewScreenMixin",
     "PauseScreenMixin",
-    "ChatComponentAccessor"
+    "ChatComponentAccessor",
+    "InputChatScreenMixin",
+    "InputSignScreenMixin",
+    "InputBookScreenMixin",
+    "InputAnvilScreenMixin",
+    "InputCommandBlockScreenMixin"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -181,5 +181,22 @@
   "tip.thinking_slow": "Enabling thinking greatly increases translation time and latency. Translation is short-text work, so keep it off.",
   "tip.api_threads": "Concurrent translation requests. 6-8 works well for cloud APIs; higher may hit rate limits.",
   "tip.backend_mode": "Local model runs offline. Online API needs a key and its speed depends on the provider.",
-  "tip.api_key_optional": "Local or LAN services (Termux Ollama, LM Studio, vLLM...) usually need no API key — just leave it empty."
+  "tip.api_key_optional": "Local or LAN services (Termux Ollama, LM Studio, vLLM...) usually need no API key — just leave it empty.",
+  "input.title": "Input Translation",
+  "section.input_translate": "Input Translation (live preview, translated send)",
+  "button.input_settings": "Input Translation Settings",
+  "input.enable": "Enable",
+  "input.source": "Source language",
+  "input.target": "Target language",
+  "input.glossary": "Glossary reverse lookup",
+  "input.preview": "Show preview near cursor",
+  "input.position": "Preview position",
+  "input.above": "Prefer above",
+  "input.below": "Prefer below",
+  "input.gap": "Text offset",
+  "input.wait": "Max wait before send",
+  "input.hotkey": "Hotkey (toggle feature)",
+  "input.hotkey.on": "§aInput translation on",
+  "input.hotkey.off": "§cInput translation off",
+  "input.waiting": "Translating…"
 }

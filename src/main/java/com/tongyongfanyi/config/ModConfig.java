@@ -47,6 +47,27 @@ public class ModConfig {
     public boolean mergeWholeLine = true;
     /** 左上角显示状态行（当前模型 + 是否正在翻译） */
     public boolean showHudStatus = true;
+
+    // ------------------------------------------------------------------
+    // 输入翻译：打字时在光标旁实时显示译文，确认发送时把译文发到服务端。
+    // 全部默认关/保守值，玩家不主动开启时行为与以前完全一致。
+    // ------------------------------------------------------------------
+    /** 输入翻译总开关（默认关；关掉时输入什么就发什么） */
+    public boolean inputTranslateEnabled = false;
+    /** 输入翻译的源语言，默认中文；可选 auto 自动检测 */
+    public String inputTranslateSource = "zh";
+    /** 输入翻译的目标语言，默认英语 */
+    public String inputTranslateTarget = "en";
+    /** 词表反查：中文命中词表时直接用表里的英文 */
+    public boolean inputTranslateGlossary = true;
+    /** 显示光标旁的译文气泡 */
+    public boolean inputTranslatePreview = true;
+    /** 气泡优先放光标上方；放不下自动挪到下方 */
+    public boolean inputTranslateAbove = true;
+    /** 气泡与输入文字的距离（像素） */
+    public int inputTranslateGap = 8;
+    /** 按确认后等待译文的最长时间（毫秒），超时发原文 */
+    public int inputTranslateWaitMs = 3000;
     /**
      * 句中术语替换：把句子里的术语用占位符锁成固定译名。
      * 关掉后模型自由翻译整句（语序更自然，但 Purse→钱包 这类固定叫法会变成模型自己猜）。

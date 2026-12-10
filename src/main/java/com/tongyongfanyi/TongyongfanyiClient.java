@@ -9,6 +9,7 @@ import com.tongyongfanyi.local.BundledRuntime;
 import com.tongyongfanyi.mixin.ChatComponentAccessor;
 import com.tongyongfanyi.translate.HoverTextTracker;
 import com.tongyongfanyi.translate.RemoteTables;
+import com.tongyongfanyi.translate.InputTranslate;
 import com.tongyongfanyi.translate.TranslationManager;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -42,6 +43,8 @@ public class TongyongfanyiClient implements ClientModInitializer {
     public static final String TOGGLE_KEY_NAME = "key.tongyongfanyi.toggle_original";
     public static final String RESCAN_KEY_NAME = "key.tongyongfanyi.rescan_english";
     public static final String FORCE_KEY_NAME = "key.tongyongfanyi.force_retranslate";
+    /** 一键开关「输入翻译」功能 */
+    public static final String INPUT_TOGGLE_KEY_NAME = "key.tongyongfanyi.input_translate";
 
     private static TongyongfanyiClient instance;
 
@@ -61,6 +64,8 @@ public class TongyongfanyiClient implements ClientModInitializer {
         // 译文写进缓存后让聊天栏重新排版：首次显示出来的英文会原地变成中文，
         // 这是聊天栏不再漏翻的关键（消息进栏后就被拆成固定行了）。
         translationManager.setOnCacheUpdated(TongyongfanyiClient::scheduleChatRefresh);
+        // 输入翻译：跟随光标实时显示译文，确认发送时替换成译文（默认关）
+        InputTranslate.get().configure(config, translationManager);
         interceptor = new MessageInterceptor(translationManager);
         interceptor.register();
         registerCommand();
@@ -310,10 +315,23 @@ public class TongyongfanyiClient implements ClientModInitializer {
                 keyboardType(),
                 InputConstants.KEY_R,
                 category));
+        inputToggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                INPUT_TOGGLE_KEY_NAME,
+                keyboardType(),
+                InputConstants.UNKNOWN.getValue(),   // 默认不绑定，玩家在子页面里自己设
+                category));
+        net.fabricmc.fabric.api.client.screen.v1.ScreenEvents.AFTER_INIT.register(
+                (client, screen, width, height) ->
+                        net.fabricmc.fabric.api.client.screen.v1.ScreenEvents
+                                .afterForeground(screen)
+                                .register((s, extractor, mouseX, mouseY, delta) ->
+                                        InputTranslate.get().render(client, extractor, mouseX, mouseY)));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             pollToggleKey(client);
             pollRescanKey(client);
             pollForceKey(client);
+            pollInputToggleKey(client);
+            InputTranslate.get().tick(client);
             tickChatRefresh();
             tickErrorNotice(client);
         });
@@ -349,6 +367,9 @@ public class TongyongfanyiClient implements ClientModInitializer {
     private static KeyMapping forceKey;
     private static volatile boolean forceHeld;
     private static volatile long lastForceAt;
+    private static volatile boolean inputHeld;
+    private static volatile long lastInputAt;
+    private static KeyMapping inputToggleKey;
 
     /**
      * 在任何界面都能按切换键，唯独正在输入文字时不抢。
@@ -620,6 +641,37 @@ public class TongyongfanyiClient implements ClientModInitializer {
         }
         lastForceAt = now;
         applyForce(client);
+    }
+
+    /** 输入翻译快捷键：一键开关本功能，状态写回配置并落盘 */
+    private static void pollInputToggleKey(Minecraft client) {
+        KeyMapping key = inputToggleKey;
+        if (key == null) {
+            return;
+        }
+        boolean clicked = false;
+        while (key.consumeClick()) {
+            clicked = true;
+        }
+        boolean down = toggleKeyDown(key);
+        boolean pressed = (down && !inputHeld) || clicked;
+        inputHeld = down;
+        if (!pressed || System.currentTimeMillis() - lastInputAt < 300L) {
+            return;
+        }
+        if (isTyping(client)) {
+            return;
+        }
+        lastInputAt = System.currentTimeMillis();
+        TongyongfanyiClient mod = getInstance();
+        if (mod == null) {
+            return;
+        }
+        ModConfig cfg = mod.getConfig();
+        cfg.inputTranslateEnabled = !cfg.inputTranslateEnabled;
+        mod.getConfigManager().save(cfg);
+        chatFeedback(client, I18n.t(cfg.inputTranslateEnabled
+                ? "input.hotkey.on" : "input.hotkey.off"));
     }
 
     /** 给聊天栏发一条提示；客户端 tick 与后台线程都会调用，统一切回主线程 */

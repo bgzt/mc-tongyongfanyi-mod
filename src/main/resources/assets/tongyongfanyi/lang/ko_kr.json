@@ -181,5 +181,22 @@
   "tip.thinking_slow": "사고 모드를 켜면 번역 시간과 지연이 크게 늘어납니다. 짧은 문장 번역에는 끄는 것을 권장합니다.",
   "tip.api_threads": "동시에 보내는 번역 요청 수. 클라우드 API는 6~8이 적당하며 너무 높으면 제한될 수 있습니다.",
   "tip.backend_mode": "로컬 모델은 오프라인으로 동작합니다. 온라인 API는 키가 필요하고 속도는 제공자에 따라 다릅니다.",
-  "tip.api_key_optional": "로컬 또는 LAN 서비스(Termux의 Ollama, LM Studio, vLLM 등)는 보통 키가 필요 없습니다. 비워 두세요."
+  "tip.api_key_optional": "로컬 또는 LAN 서비스(Termux의 Ollama, LM Studio, vLLM 등)는 보통 키가 필요 없습니다. 비워 두세요.",
+  "input.title": "Input Translation",
+  "section.input_translate": "Input Translation (live preview, translated send)",
+  "button.input_settings": "Input Translation Settings",
+  "input.enable": "Enable",
+  "input.source": "Source language",
+  "input.target": "Target language",
+  "input.glossary": "Glossary reverse lookup",
+  "input.preview": "Show preview near cursor",
+  "input.position": "Preview position",
+  "input.above": "Prefer above",
+  "input.below": "Prefer below",
+  "input.gap": "Text offset",
+  "input.wait": "Max wait before send",
+  "input.hotkey": "Hotkey (toggle feature)",
+  "input.hotkey.on": "§aInput translation on",
+  "input.hotkey.off": "§cInput translation off",
+  "input.waiting": "Translating…"
 }

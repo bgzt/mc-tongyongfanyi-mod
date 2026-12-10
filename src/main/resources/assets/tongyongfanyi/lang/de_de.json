@@ -181,5 +181,22 @@
   "tip.thinking_slow": "Denkmodus deutlich erhöht Übersetzungszeit und Latenz. Für kurze Texte besser aus lassen.",
   "tip.api_threads": "Gleichzeitige Übersetzungsanfragen. 6-8 ist für Cloud-APIs sinnvoll; mehr kann Limits auslösen.",
   "tip.backend_mode": "Lokales Modell läuft offline. Online-API braucht einen Schlüssel, Tempo hängt vom Anbieter ab.",
-  "tip.api_key_optional": "Lokale oder LAN-Dienste (Termux-Ollama, LM Studio, vLLM…) brauchen meist keinen Schlüssel – einfach leer lassen."
+  "tip.api_key_optional": "Lokale oder LAN-Dienste (Termux-Ollama, LM Studio, vLLM…) brauchen meist keinen Schlüssel – einfach leer lassen.",
+  "input.title": "Input Translation",
+  "section.input_translate": "Input Translation (live preview, translated send)",
+  "button.input_settings": "Input Translation Settings",
+  "input.enable": "Enable",
+  "input.source": "Source language",
+  "input.target": "Target language",
+  "input.glossary": "Glossary reverse lookup",
+  "input.preview": "Show preview near cursor",
+  "input.position": "Preview position",
+  "input.above": "Prefer above",
+  "input.below": "Prefer below",
+  "input.gap": "Text offset",
+  "input.wait": "Max wait before send",
+  "input.hotkey": "Hotkey (toggle feature)",
+  "input.hotkey.on": "§aInput translation on",
+  "input.hotkey.off": "§cInput translation off",
+  "input.waiting": "Translating…"
 }

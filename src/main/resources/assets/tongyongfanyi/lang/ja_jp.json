@@ -181,5 +181,22 @@
   "tip.thinking_slow": "思考モードを有効にすると翻訳時間と遅延が大幅に増えます。短文翻訳ではオフ推奨です。",
   "tip.api_threads": "同時に送る翻訳リクエスト数。クラウド API なら 6〜8 が目安、多すぎると制限されます。",
   "tip.backend_mode": "ローカルモデルはオフラインで動作。オンライン API はキーが必要で速度は提供元次第です。",
-  "tip.api_key_optional": "ローカル／LAN のサービス（Termux の Ollama、LM Studio、vLLM など）は通常キー不要です。空欄のままで構いません。"
+  "tip.api_key_optional": "ローカル／LAN のサービス（Termux の Ollama、LM Studio、vLLM など）は通常キー不要です。空欄のままで構いません。",
+  "input.title": "Input Translation",
+  "section.input_translate": "Input Translation (live preview, translated send)",
+  "button.input_settings": "Input Translation Settings",
+  "input.enable": "Enable",
+  "input.source": "Source language",
+  "input.target": "Target language",
+  "input.glossary": "Glossary reverse lookup",
+  "input.preview": "Show preview near cursor",
+  "input.position": "Preview position",
+  "input.above": "Prefer above",
+  "input.below": "Prefer below",
+  "input.gap": "Text offset",
+  "input.wait": "Max wait before send",
+  "input.hotkey": "Hotkey (toggle feature)",
+  "input.hotkey.on": "§aInput translation on",
+  "input.hotkey.off": "§cInput translation off",
+  "input.waiting": "Translating…"
 }

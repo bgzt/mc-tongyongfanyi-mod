@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,6 +66,10 @@ public final class Glossary {
     private static volatile Map<String, String> builtinMap = Map.of();
     private static volatile Pattern pattern = Pattern.compile("(?!)");
     private static volatile Map<String, String> exactMap = Map.of();
+
+    /** 输入翻译用：中文 → 英文反查表（歧义条目已剔除），与 patternReverse 配套 */
+    private static volatile Map<String, String> reverseMap = Map.of();
+    private static volatile Pattern reversePattern;
     /** 内置 NEU 物品名（小写键），是否并入 {@link #exactMap} 由设置页开关控制 */
     private static volatile Map<String, String> itemNames = Map.of();
     private static volatile boolean itemsEnabled = true;
@@ -188,6 +193,7 @@ public final class Glossary {
         }
         itemNames = loaded;
         rebuildExact();
+        rebuildReverse();
         builtinMap = builtin;
         pattern = Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE);
         locations = loadLocations();
@@ -231,6 +237,118 @@ public final class Glossary {
         exactMap = exact;
     }
 
+    // ------------------------------------------------------------------
+    // 输入翻译专用：中文 → 英文反查
+    // ------------------------------------------------------------------
+
+    /** 反查时剥掉物品名前面的装饰字符（NEU 表里有 \ue000 这类私有区图标前缀） */
+    private static String normalizeReverseEn(String en) {
+        if (en == null) {
+            return "";
+        }
+        String s = en.trim();
+        while (!s.isEmpty()) {
+            char c = s.charAt(0);
+            if (Character.isWhitespace(c) || Character.isISOControl(c)
+                    || Character.getType(c) == Character.PRIVATE_USE) {
+                s = s.substring(1);
+            } else {
+                break;
+            }
+        }
+        return s.trim();
+    }
+
+    /** 词形变化后缀：enchant / enchanted / enchanting / enchantments 视为同一个词 */
+    private static final Pattern INFLECTION = Pattern.compile("(?i)(s|es|d|ed|ing|ment|ments)");
+
+    /**
+     * 一组英文里挑出可安全反查的那个：只有"同一个词的变形"才算唯一，
+     * 语义不同的（铁匠 / iron forger、rune i / rune iii）宁可不反查。
+     */
+    private static String uniqueInflection(Set<String> ens) {
+        if (ens.size() == 1) {
+            return ens.iterator().next();
+        }
+        List<String> sorted = new ArrayList<>(ens);
+        sorted.sort(Comparator.comparingInt(String::length));
+        for (String base : sorted) {
+            boolean all = true;
+            for (String other : ens) {
+                if (other.equals(base)) {
+                    continue;
+                }
+                if (!other.startsWith(base)
+                        || !INFLECTION.matcher(other.substring(base.length())).matches()) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) {
+                return base;
+            }
+        }
+        return null;
+    }
+
+    /** 由「英→中」整句表生成「中→英」反查表；歧义条目直接剔除 */
+    private static synchronized void rebuildReverse() {
+        Map<String, Set<String>> byZh = new HashMap<>();
+        for (Map.Entry<String, String> e : exactMap.entrySet()) {
+            String zh = e.getValue() == null ? "" : e.getValue().trim();
+            String en = normalizeReverseEn(e.getKey());
+            if (zh.isEmpty() || en.isEmpty()) {
+                continue;
+            }
+            byZh.computeIfAbsent(zh, k -> new HashSet<>()).add(en);
+        }
+        Map<String, String> out = new HashMap<>();
+        byZh.forEach((zh, ens) -> {
+            String pick = uniqueInflection(ens);
+            if (pick != null) {
+                out.put(zh, pick);
+            }
+        });
+        reverseMap = out;
+        List<String> keys = new ArrayList<>(out.keySet());
+        if (keys.isEmpty()) {
+            reversePattern = null;
+            return;
+        }
+        keys.sort(Comparator.comparingInt(String::length).reversed());
+        StringBuilder sb = new StringBuilder("(");
+        for (int i = 0; i < keys.size(); i++) {
+            if (i > 0) {
+                sb.append('|');
+            }
+            sb.append(Pattern.quote(keys.get(i)));
+        }
+        sb.append(')');
+        reversePattern = Pattern.compile(sb.toString());
+    }
+
+    /** 整句中文反查：命中词表的部分替换成英文，其余原样交模型 */
+    public static String reverseReplace(String text) {
+        Pattern p = reversePattern;
+        if (text == null || text.isEmpty() || p == null) {
+            return text;
+        }
+        Map<String, String> map = reverseMap;
+        Matcher m = p.matcher(text);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String en = map.get(m.group(1));
+            m.appendReplacement(sb, Matcher.quoteReplacement(en != null ? en : m.group(1)));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    /** 精确反查一个中文词组；有歧义或没收录时返回 null */
+    public static String reverseExact(String zh) {
+        return zh == null ? null : reverseMap.get(zh.trim());
+    }
+
     /** 设置页的「内置物品名表」开关：立即生效，不需要重启或重新加载模型 */
     public static synchronized void setItemNamesEnabled(boolean on) {
         if (itemsEnabled == on) {
@@ -244,6 +362,7 @@ public final class Glossary {
             itemNames = loaded;
         }
         rebuildExact();
+        rebuildReverse();
         LOGGER.info("内置物品名表已{}（整句直出 {} 条）", on ? "启用" : "关闭", exactMap.size());
     }
 
