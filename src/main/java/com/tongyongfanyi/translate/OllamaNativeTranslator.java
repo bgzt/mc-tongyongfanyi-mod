@@ -71,13 +71,170 @@ public class OllamaNativeTranslator {
      * {@code /v1/chat/completions}。上层提示词、术语表、缓存、质量判定全部复用，
      * 换后端只影响这一层。
      */
+    /**
+     * 通用对话入口：给 Wiki 问答等非翻译功能复用同一套后端（本地 Ollama / OpenAI / Anthropic）。
+     *
+     * <p>与 {@code translateFull} 的区别：这里不套翻译提示词、不做术语占位符、不做译后判定，
+     * 调用方自己写完整的 system/user。三种协议的差异仍由 {@link #postChat} 统一抹平，
+     * 并发槽、超时、活动计时也一并复用。
+     */
+    public String chatRaw(String system, String userText, double temperature, int maxTokens) throws Exception {
+        return postChat(system, userText, temperature, maxTokens);
+    }
+
+    /**
+     * 指定本次请求是否开启模型原生思考（本地 Ollama 的 {@code think} 开关）。
+     *
+     * <p>Wiki 问答的「思考档位」用这个入口：本地模型只有 think 开/关（Ollama 原生 API
+     * 对本地模型没有 low/medium/high 分档），思考深度靠 {@code maxTokens} 预算间接控制。
+     * {@code thinking} 为 null 时沿用全局配置（翻译默认关）。
+     */
+    public String chatRaw(String system, String userText, double temperature, int maxTokens,
+                          Boolean thinking) throws Exception {
+        return postChat(system, userText, temperature, maxTokens, thinking);
+    }
+
+    /**
+     * Wiki 问答专用：可指定本次请求超时（毫秒）。
+     * 本地思考模型在 GPU 上一次问答要几十秒，不能被翻译用的 20s 全局超时掐断。
+     * {@code timeoutOverrideMs} 只作用于本次请求，不改全局配置、不影响翻译。
+     */
+    public String chatRaw(String system, String userText, double temperature, int maxTokens,
+                          Boolean thinking, Integer timeoutOverrideMs) throws Exception {
+        return postChat(system, userText, temperature, maxTokens, thinking, timeoutOverrideMs);
+    }
+
+    /**
+     * 识图：把一张图片（base64，不含 data: 前缀）连同问题发给视觉模型。
+     *
+     * <p>只支持本地 Ollama 和 Ollama 协议的 API（它们用 {@code images} 字段）。
+     * OpenAI / Anthropic 协议的图传格式不同，走不通时抛异常让上层提示换模型。
+     */
+    public String chatWithImage(String system, String userText, String base64Image) throws Exception {
+        return chatWithImage(system, userText, base64Image, null);
+    }
+
+    /**
+     * 识图（可指定模型）：{@code modelOverride} 非空时用它而不是翻译模型。
+     *
+     * <p>这是「OCR 单独做成模型包」的代码入口：玩家装了独立视觉/OCR 模型包后，
+     * 在设置里填它的模型名，识图就走那个模型，翻译仍用原来的轻量文本模型。
+     * 指定的模型必须由 Ollama 可见（模型包解到同一个 models 目录即可）。
+     */
+    public String chatWithImage(String system, String userText, String base64Image,
+                                String modelOverride) throws Exception {
+        if (apiMode && !com.tongyongfanyi.config.ApiModels.PROTOCOL_OLLAMA.equalsIgnoreCase(apiProtocol)) {
+            throw new IllegalStateException("当前 API 协议不支持识图，请改用本地视觉模型或 Ollama 协议的 API");
+        }
+        String useModel = modelOverride == null || modelOverride.isBlank() ? model : modelOverride.trim();
+        JsonObject payload = new JsonObject();
+        payload.addProperty("model", useModel);
+        payload.addProperty("stream", false);
+        JsonArray messages = new JsonArray();
+        JsonObject sys = new JsonObject();
+        sys.addProperty("role", "system");
+        sys.addProperty("content", system);
+        messages.add(sys);
+        JsonObject user = new JsonObject();
+        user.addProperty("role", "user");
+        user.addProperty("content", userText);
+        JsonArray images = new JsonArray();
+        images.add(base64Image);
+        user.add("images", images);
+        messages.add(user);
+        payload.add("messages", messages);
+        JsonObject options = new JsonObject();
+        options.addProperty("num_ctx", BundledRuntime.numCtx());
+        options.addProperty("num_predict", 512);
+        addCpuThreadsOption(options);
+        payload.add("options", options);
+
+        HttpRequest request = HttpRequest.newBuilder(
+                        URI.create(baseUrl + (baseUrl.endsWith("/") ? "" : "/") + "api/chat"))
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofMillis(Math.max(timeoutMs, 60_000)))
+                .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8))
+                .build();
+        HttpResponse<String> response = sendSerialized(request);
+        if (response.statusCode() != 200) {
+            throw new RuntimeException("视觉模型返回 " + response.statusCode());
+        }
+        JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
+        String result = root.getAsJsonObject("message").get("content").getAsString();
+        return result == null ? "" : result.trim();
+    }
+
+    /** 当前模型是否支持视觉：问 Ollama /api/show，看 capabilities 里有没有 vision */
+    public boolean supportsVision() {
+        return supportsVision(null);
+    }
+
+    /**
+     * 指定模型是否支持视觉。{@code modelOverride} 非空时探测它（独立 OCR 模型包），
+     * 否则探测当前翻译模型。
+     */
+    public boolean supportsVision(String modelOverride) {
+        // API 模式且非 Ollama 协议：无法可靠探测，交给上层按模型名判断
+        if (apiMode && !com.tongyongfanyi.config.ApiModels.PROTOCOL_OLLAMA.equalsIgnoreCase(apiProtocol)) {
+            return false;
+        }
+        String useModel = modelOverride == null || modelOverride.isBlank() ? model : modelOverride.trim();
+        try {
+            JsonObject payload = new JsonObject();
+            payload.addProperty("name", useModel);
+            HttpRequest req = HttpRequest.newBuilder(
+                            URI.create(baseUrl + (baseUrl.endsWith("/") ? "" : "/") + "api/show"))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(8))
+                    .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() != 200) {
+                return false;
+            }
+            JsonObject root = JsonParser.parseString(resp.body()).getAsJsonObject();
+            JsonArray caps = root.getAsJsonArray("capabilities");
+            if (caps != null) {
+                for (JsonElement c : caps) {
+                    if ("vision".equalsIgnoreCase(c.getAsString())) {
+                        return true;
+                    }
+                }
+            }
+            // 兜底：tensors 里有 vision/mmproj/clip 也算
+            JsonArray tensors = root.getAsJsonArray("tensors");
+            if (tensors != null) {
+                for (JsonElement t : tensors) {
+                    String n = t.getAsJsonObject().get("name").getAsString().toLowerCase(java.util.Locale.ROOT);
+                    if (n.contains("vision") || n.contains("mmproj") || n.contains("clip")) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     private String postChat(String system, String userText, double temperature, int maxTokens) throws Exception {
+        return postChat(system, userText, temperature, maxTokens, null);
+    }
+
+    /** thinkingOverride：非 null 时覆盖本次请求的思考开关（本地 Ollama think 参数） */
+    private String postChat(String system, String userText, double temperature, int maxTokens,
+                            Boolean thinkingOverride) throws Exception {
+        return postChat(system, userText, temperature, maxTokens, thinkingOverride, null);
+    }
+
+    /** timeoutOverrideMs：非 null 时覆盖本地 Ollama 请求的超时（Wiki 问答用） */
+    private String postChat(String system, String userText, double temperature, int maxTokens,
+                            Boolean thinkingOverride, Integer timeoutOverrideMs) throws Exception {
         if (!apiMode) {
-            return postOllama(system, userText, temperature, maxTokens);
+            return postOllama(system, userText, temperature, maxTokens, thinkingOverride, timeoutOverrideMs);
         }
         // 自定义服务如果是 Ollama，直接走 /api/chat，不套 OpenAI 的 /v1 路径
         if (com.tongyongfanyi.config.ApiModels.PROTOCOL_OLLAMA.equalsIgnoreCase(apiProtocol)) {
-            return postOllama(system, userText, temperature, maxTokens);
+            return postOllama(system, userText, temperature, maxTokens, thinkingOverride, timeoutOverrideMs);
         }
         // Anthropic 的 /v1/messages 与 OpenAI 的 /v1/chat/completions 结构差得远，
         // system 是顶层字段、content 是数组、鉴权走 x-api-key，必须单独实现
@@ -88,13 +245,26 @@ public class OllamaNativeTranslator {
     }
 
     private String postOllama(String system, String userText, double temperature, int maxTokens) throws Exception {
+        return postOllama(system, userText, temperature, maxTokens, null);
+    }
+
+    private String postOllama(String system, String userText, double temperature, int maxTokens,
+                              Boolean thinkingOverride) throws Exception {
+        return postOllama(system, userText, temperature, maxTokens, thinkingOverride, null);
+    }
+
+    private String postOllama(String system, String userText, double temperature, int maxTokens,
+                              Boolean thinkingOverride, Integer timeoutOverrideMs) throws Exception {
         JsonObject payload = new JsonObject();
         payload.addProperty("model", model);
         payload.addProperty("stream", false);
         payload.addProperty("keep_alive", "60m");
         // 本地模式听配置（默认关）；走 Ollama 协议的「在线」服务一律关：
         // 云端 thinking 模型同样会先吐一大段推理，把 num_predict 挤空、正文变空。
-        payload.addProperty("think", !apiMode && localThinking);
+        // thinkingOverride 非 null 时（Wiki 思考档位）覆盖，让问答可以专门开思考而不影响翻译。
+        boolean think = thinkingOverride != null
+                ? thinkingOverride : (!apiMode && localThinking);
+        payload.addProperty("think", think);
 
         JsonArray messages = new JsonArray();
         JsonObject sys = new JsonObject();
@@ -116,12 +286,15 @@ public class OllamaNativeTranslator {
         options.addProperty("num_predict", maxTokens);
         // 与所有请求保持同一个 num_ctx，否则 Ollama 会卸载重载模型
         options.addProperty("num_ctx", BundledRuntime.numCtx());
+        addCpuThreadsOption(options);
         payload.add("options", options);
 
+        int effTimeout = timeoutOverrideMs != null
+                ? Math.max(1000, timeoutOverrideMs) : requestTimeout(userText);
         HttpRequest request = HttpRequest.newBuilder(
                         URI.create(baseUrl + (baseUrl.endsWith("/") ? "" : "/") + "api/chat"))
                 .header("Content-Type", "application/json")
-                .timeout(Duration.ofMillis(requestTimeout(userText)))
+                .timeout(Duration.ofMillis(effTimeout))
                 .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8))
                 .build();
         HttpResponse<String> response = sendSerialized(request);
@@ -326,6 +499,14 @@ public class OllamaNativeTranslator {
     }
 
     /** 把超时毫秒数收敛到 [1000, 60000]，防止配置写错导致请求永久挂起 */
+    /** 设置了 CPU 线程数才写 num_thread，所有本地请求统一带同一个值，避免 runner 反复重建 */
+    private static void addCpuThreadsOption(JsonObject options) {
+        int threads = BundledRuntime.cpuThreads();
+        if (threads > 0) {
+            options.addProperty("num_thread", threads);
+        }
+    }
+
     private static int clampTimeout(int timeoutMs) {
         return Math.max(1000, Math.min(60000, timeoutMs));
     }
@@ -481,6 +662,7 @@ public class OllamaNativeTranslator {
         if (segmented) {
             systemPrompt += "文本里的 [数字] 是颜色分段标记，必须原样保留："
                     + "位置、编号、顺序都不能改，不能删除、不能合并、不要把标记翻译成中文。"
+                    + "标记只是编号、不是内容：绝对不要把 [1][2] 之类译成「第 1 个」「1 个」这类序号。"
                     + "每个标记后面只放它那一段文字的译文，整句读起来要连贯。";
         }
 
@@ -592,6 +774,9 @@ public class OllamaNativeTranslator {
         if (brief) {
             sb.append("规则：不解释、不加引号、不补原文没有的内容；")
                     .append("数字、§颜色码、[数字] 标记原样保留；")
+                    .append("数字+x（如 3x）表示数量，译成「3 个」这类量词，不要译成「3倍」；")
+                    .append("+3、+2% 这类属性/货币数值照写原样，不要加「个」「条」等量词；")
+                    .append("只有跟在技能/附魔/等级名后的 I、II、III（如 Training I）才是等级、要原样保留；作主语的 I 是「我」，必须译成「我」；")
                     .append("玩家 ID、UUID、网址保留原文；")
                     .append("已经是").append(target).append("的词原样保留，不要改写；")
                     // 这一句是「Recipe Book → Recipe 书」的根因修复：
@@ -627,14 +812,18 @@ public class OllamaNativeTranslator {
                 // 计分板 / 任务目标里常见 "Talk to ..."：三个点是占位符，别照搬成「与…交谈」
                 .append("原文里的 ... 是占位符，译文里不要保留，按上下文自然表达；")
                 // 附魔/技能等级：Growth I、Piercing I、Lava Rune I
-                .append("大写 I、II、III 等罗马数字是等级，必须原样保留，")
-                .append("绝不能把等级 I 当成英语代词译成「我」。\n")
+                .append("只有紧跟在技能/附魔/等级名称后面的 I、II、III 才是等级（如 Training I、Lapidary I），原样保留；")
+                .append("句子里作主语的 I（I think、I am、who I am）是英语代词，必须译成「我」，绝不能照抄 I。\n")
                 // 语序：0.8B/1.8B 小模型最容易逐词对译，不明确要求重组的话
                 // 会翻出「收集 20 个 原木 为 我」这种英文词序。
                 .append("语序：按").append(target)
                 .append("的自然语序重组整句，严禁逐词对译；英语的后置定语、介词短语、")
                 .append("时间与地点状语要移到").append(target)
                 .append("习惯的位置；数量词后补合适的量词；")
+                .append("数字+x（如 3x、#x）表示数量，译成「3 个」这类量词，不要译成「3倍」；")
+                // 属性/货币前面的 +3、+2%、+50% 是数值不是数量：模型看到「+3 Snapping Turtle」
+                // 会翻成「3 个蛇形爬行者」，把「个」错误地挂到后一个词上。
+                .append("属性或货币前面的 +3、+2%、+50% 是数值，照写「+3」不要加「个」等量词；")
                 .append("编号标记按它在句中的位置自然嵌入，不要因为它打乱语序。");
         if (strict) {
             sb.append("必须给出").append(target)
@@ -648,11 +837,16 @@ public class OllamaNativeTranslator {
 
     public static OllamaNativeTranslator create(ModConfig config) {
         if ("api".equalsIgnoreCase(config.translateBackend)) {
+            BundledRuntime.setActiveModel("", true);
             return new OllamaNativeTranslator(config.apiBaseUrl, config.apiModel, config.timeoutMs,
                     true, com.tongyongfanyi.config.ApiKeyStore.load(),
                     config.apiProtocol, config.apiReasoning);
         }
-        return new OllamaNativeTranslator(BundledRuntime.baseUrl(), BundledRuntime.modelName(),
+        // 「模型选择」页选中的 Ollama 已装模型优先；为空则用内置模型包的模型
+        String localModel = config.activeModel == null || config.activeModel.isBlank()
+                ? BundledRuntime.modelName() : config.activeModel.trim();
+        BundledRuntime.setActiveModel(localModel, false);
+        return new OllamaNativeTranslator(BundledRuntime.baseUrl(), localModel,
                 config.timeoutMs, false, null, "openai", "off", config.localThinking);
     }
 }

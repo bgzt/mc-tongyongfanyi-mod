@@ -349,6 +349,41 @@ public final class Glossary {
         return zh == null ? null : reverseMap.get(zh.trim());
     }
 
+    /**
+     * 从中文文本里找出词表能反查成英文的专名短语（按出现顺序，长词优先、去重）。
+     * 给 Wiki 问答阶段 1 补强搜索词：模型常把"护符"这种物品类型词胡乱译成 Shield/Armor，
+     * 词表里有现成的 Night Vision Charm 就能直接补进去。
+     */
+    public static List<String> reverseTerms(String zhText) {
+        List<String> out = new ArrayList<>();
+        if (zhText == null || zhText.isEmpty()) {
+            return out;
+        }
+        Pattern p = reversePattern;
+        Map<String, String> map = reverseMap;
+        if (p == null || map == null) {
+            return out;
+        }
+        Matcher m = p.matcher(zhText);
+        while (m.find()) {
+            String en = map.get(m.group(1));
+            if (en == null || en.isBlank()) {
+                continue;
+            }
+            boolean dup = false;
+            for (String x : out) {
+                if (x.equalsIgnoreCase(en)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                out.add(en);
+            }
+        }
+        return out;
+    }
+
     /** 设置页的「内置物品名表」开关：立即生效，不需要重启或重新加载模型 */
     public static synchronized void setItemNamesEnabled(boolean on) {
         if (itemsEnabled == on) {
@@ -642,6 +677,10 @@ public final class Glossary {
             "Extra Information from Tab list not found!");
     private static final Pattern SKY_CARNIVAL = Pattern.compile(
             "Carnival Tickets are ready to be claimed!");
+    /** JEI 启动时对「服务器不提供配方」的固定警告：BungeeCord 是代理名不能翻，两个版本号原样保留 */
+    private static final Pattern JEI_NO_RECIPES = Pattern.compile(
+            "This (\\S+) BungeeCord \\(([\\d.]+)\\) <- (\\S+) ([\\d.]+) server does not provide recipes to JEI\\."
+                    + " JEI is showing default recipes from your client, which may be different on the server\\.");
 
     /**
      * 聊天里反复出现的固定提示，本地拼出整句中文。
@@ -658,7 +697,8 @@ public final class Glossary {
         String flat = CHAT_COLOR_CODE.matcher(
                 SEG_MARK_CHAT.matcher(text).replaceAll("")).replaceAll("").trim();
         if (flat.indexOf("stash") < 0 && flat.indexOf("Carnival Tickets") < 0
-                && flat.indexOf("Tab list") < 0 && flat.indexOf("pick them up") < 0) {
+                && flat.indexOf("Tab list") < 0 && flat.indexOf("pick them up") < 0
+                && flat.indexOf("does not provide recipes to JEI") < 0) {
             return null;
         }
         Matcher m;
@@ -680,6 +720,10 @@ public final class Glossary {
         }
         if (SKY_CARNIVAL.matcher(flat).find()) {
             return "[SkyHanni] 嘉年华票券可以领取了！[点击传送到嘉年华，或关闭此功能]";
+        }
+        if ((m = JEI_NO_RECIPES.matcher(flat)).find()) {
+            return "JEI：" + m.group(1) + " BungeeCord（" + m.group(2) + "）<- " + m.group(3)
+                    + " " + m.group(4) + " 服务器未向 JEI 提供配方，当前显示的是你客户端的默认配方，可能与服务器上的不同。";
         }
         return null;
     }

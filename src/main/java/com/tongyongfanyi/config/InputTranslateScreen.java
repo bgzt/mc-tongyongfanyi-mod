@@ -13,7 +13,7 @@ import java.util.List;
 
 /** 「输入翻译」功能的独立设置子页面：所有修改即时写盘，不点完成也不会丢 */
 public class InputTranslateScreen extends BaseSettingsScreen {
-    private static final int W = 420;
+    private static final int W = 300;
     private final ModConfig config;
     private final ConfigManager configManager;
     private Button hotkeyButton;
@@ -141,11 +141,9 @@ public class InputTranslateScreen extends BaseSettingsScreen {
                 ? I18n.t("key.unbound") : key.getDisplayName().getString();
     }
 
-    /** 只刷新按钮文字，不重建整个页面（录键中的按钮要保住 capturing 状态） */
+    /** 原地重建本页控件：只更新按钮文字，不 setScreen（避免整屏闪一下） */
     private void refresh() {
-        if (minecraft != null) {
-            minecraft.setScreenAndShow(new InputTranslateScreen(config, configManager, parentScreen()));
-        }
+        rebuildInPlace();
     }
 
     @Override

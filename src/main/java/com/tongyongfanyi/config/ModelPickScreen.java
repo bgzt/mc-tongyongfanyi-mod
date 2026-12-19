@@ -44,7 +44,7 @@ public class ModelPickScreen extends BaseSettingsScreen {
                         onPick.accept(m);
                         if (minecraft != null) {
                             // 选完立刻回上一页，并把选中的模型带回去
-                            minecraft.setScreenAndShow(parentScreen());
+                            minecraft.gui.setScreen(parentScreen());
                         }
                     })
                     .bounds((width - w) / 2, rowY, w, ROW_H)

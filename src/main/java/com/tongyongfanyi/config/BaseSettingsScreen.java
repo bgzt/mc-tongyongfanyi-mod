@@ -28,7 +28,7 @@ public abstract class BaseSettingsScreen extends Screen {
     private static final int DONE_H = 20;
 
     /** 两列布局：单列宽度、列间距。窗口太窄时自动退回单列 */
-    protected static final int COL_W = 230;
+    protected static final int COL_W = 180;
     protected static final int COL_GAP = 16;
 
     protected int baseY = 40;
@@ -43,6 +43,8 @@ public abstract class BaseSettingsScreen extends Screen {
     private final Screen parent;
     /** 底部固定的「完成」按钮，不随内容滚动 */
     private Button doneButton;
+    /** 当前展开的下拉框（同一时刻只允许一个展开），null 表示都收起 */
+    private DropdownWidget<?> openDropdown;
 
     protected record LabelPos(String text, int y) {
     }
@@ -67,25 +69,53 @@ public abstract class BaseSettingsScreen extends Screen {
     @Override
     protected void init() {
         super.init();
-        baseY = 40;
+        rebuildInPlace();
+        scrollOffset = 0;
+        applyScroll();
+    }
+
+    /**
+     * 在<b>当前 Screen 实例内</b>重建控件（不 setScreen）。
+     *
+     * <p>以前各设置页点按钮后靠 {@code minecraft.gui.setScreen(new XxxScreen(...))}
+     * 刷新，每次点击都换一整个 Screen 实例 → 全屏重建、闪一下。改成只清掉本页控件再
+     * 重新构建，视觉上原地更新，不再闪。保留 {@link #scrollOffset} 以免刷新后跳回顶部。
+     */
+    protected void rebuildInPlace() {
+        openDropdown = null;   // 旧控件即将销毁，先忘掉展开态，避免悬空引用
         clearWidgets();
         fieldLabels.clear();
         sectionHeaders.clear();
         widgetBase.clear();
+        baseY = 40;
         rebuild();
         // 和原版选项子页面一样，底部居中放一个不参与滚动的「完成」按钮
         doneButton = Button.builder(I18n.c("button.done"), btn -> onDone())
                 .bounds(width / 2 - DONE_W / 2, height - 27, DONE_W, DONE_H)
                 .build();
         addRenderableWidget(doneButton);
-        scrollOffset = 0;
         maxScroll = Math.max(0, baseY + 30 - height + FOOTER_H);
+        scrollOffset = Math.min(scrollOffset, maxScroll);
         for (GuiEventListener child : children()) {
             if (child instanceof AbstractWidget w) {
                 widgetBase.put(w, new WidgetBase(w.getX(), w.getY()));
             }
         }
         applyScroll();
+    }
+
+    /** 下拉框被点击：点已展开的收起它，点另一个的先收起旧的再展开新的 */
+    protected void onDropdownToggled(DropdownWidget<?> dropdown) {
+        if (openDropdown == dropdown) {
+            dropdown.close();
+            openDropdown = null;
+        } else {
+            if (openDropdown != null) {
+                openDropdown.close();
+            }
+            openDropdown = dropdown;
+            dropdown.setOpen(true);
+        }
     }
 
     /**
@@ -100,7 +130,7 @@ public abstract class BaseSettingsScreen extends Screen {
     @Override
     public void onClose() {
         if (parent != null && this.minecraft != null) {
-            this.minecraft.setScreenAndShow(parent);
+            this.minecraft.gui.setScreen(parent);
         } else {
             super.onClose();
         }
@@ -205,6 +235,10 @@ public abstract class BaseSettingsScreen extends Screen {
         }
         extractFooter(graphics, x);
         drawScrollbar(graphics);
+        // 下拉列表最后画，盖在其它控件之上；它自己会按按钮当前位置决定向上/向下展开
+        if (openDropdown != null) {
+            openDropdown.extractOverlay(graphics, font, height, mouseX, mouseY);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -285,6 +319,17 @@ public abstract class BaseSettingsScreen extends Screen {
 
     @Override
     public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
+        // 展开的下拉框优先：点列表项直接选中；点按钮本身交给它自己 toggle；
+        // 点其它地方先收起下拉，再让这次点击照常落到目标控件上。
+        if (openDropdown != null) {
+            if (openDropdown.handleOverlayClick(event.x(), event.y(), height)) {
+                return true;
+            }
+            if (!openDropdown.isMouseOver(event.x(), event.y())) {
+                openDropdown.close();
+                openDropdown = null;
+            }
+        }
         if (inBar(event.x(), event.y())) {
             draggingBar = true;
             scrollFromBar(event.y());
@@ -317,6 +362,11 @@ public abstract class BaseSettingsScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        // 鼠标停在展开的下拉列表上时先滚列表，不滚页面
+        if (openDropdown != null
+                && openDropdown.handleOverlayScroll(verticalAmount, mouseX, mouseY, height)) {
+            return true;
+        }
         int newOffset = scrollOffset - (int) Math.round(verticalAmount * 10);
         newOffset = Math.max(0, Math.min(newOffset, maxScroll));
         if (newOffset != scrollOffset) {
@@ -344,6 +394,31 @@ public abstract class BaseSettingsScreen extends Screen {
             }
         }
         return java.util.Optional.empty();
+    }
+
+    /** 开关按钮（默认宽度 230 / 高 20），供各设置子页复用。 */
+    protected Button toggle(String label, boolean initial,
+                            java.util.function.Consumer<Boolean> setter) {
+        return toggle(label, initial, 230, 20, setter);
+    }
+
+    /** 开关按钮：「标签: 开/关」，点击翻转。供各设置子页复用。 */
+    protected Button toggle(String label, boolean initial, int w, int h,
+                            java.util.function.Consumer<Boolean> setter) {
+        boolean[] on = {initial};
+        return Button.builder(stateText(label, on[0]), btn -> {
+            on[0] = !on[0];
+            setter.accept(on[0]);
+            btn.setMessage(stateText(label, on[0]));
+        }).bounds(0, 0, w, h).build();
+    }
+
+    protected static Component stateText(String label, boolean on) {
+        return Component.literal(I18n.t("state.row", label, state(on)));
+    }
+
+    protected static String state(boolean on) {
+        return I18n.t(on ? "state.on" : "state.off");
     }
 
     /**

@@ -68,6 +68,77 @@ public class ModConfig {
     public int inputTranslateGap = 8;
     /** 按确认后等待译文的最长时间（毫秒），超时发原文 */
     public int inputTranslateWaitMs = 3000;
+
+    // ------------------------------------------------------------------
+    // Wiki 问答：按快捷键弹界面，提问时让模型读社区 Wiki 正文用中文回答。
+    // 只在玩家主动提问时联网，平时不碰网络。
+    // ------------------------------------------------------------------
+    /** 翻译专用模型的"效果可能差"提醒是否已确认（本次生效，写盘持久化） */
+    public boolean wikiQaWarnDismissed = false;
+    /** Wiki 问答模式：hypixel=Hypixel SkyBlock 辅助；minecraft=我的世界通用(搜 MC 百科) */
+    public String wikiQaMode = "hypixel";
+    /**
+     * Wiki 问答思考档位：off=关（快）；standard=开原生 think（严谨但慢）；
+     * deep=开 think + 更大 token 预算 + 更强的逐步核对提示（最慢最严谨）。
+     * 只影响问答请求，不重载模型、不影响翻译。老配置的 boolean wikiQaThinking 已废弃（读到的是 null → off）。
+     */
+    public String wikiQaThinkLevel = "off";
+    /**
+     * 显示的问答历史字数上限：问题+答案累计超过这个字数时，自动删掉最旧的一轮，
+     * 免得长会话把面板撑爆。只影响「显示的历史」，不动单轮问答的上下文。
+     * 可在 Wiki 问答设置页输入调整（1000~1000000，越大越晚清理）。
+     */
+    public int wikiQaHistoryLimit = 10000;
+    /**
+     * Wiki 问答回答引擎：local=本地模型（离线、免费、慢）；api=在线大模型直接回答（快、强、需密钥）。
+     * api 模式跳过本地模型与 Wiki 资料整理，直接问在线 AI；未配置密钥时自动回退本地。
+     */
+    public String wikiQaEngine = "local";
+    /**
+     * Wiki 问答「输出预算」：单次回答最多生成多少 token（num_predict）。档位 2048/4096/8192/16384。
+     * 思考模型会先写 reasoning 再写正文，预算太小会导致正文没额度输出；默认 4096（4K）。
+     * 只影响回答长度上限，不占常驻显存（显存由 num_ctx 决定）。
+     */
+    public int wikiQaOutputTokens = 4096;
+    /** 问答智能降级：本地模型答不上来/搜不到资料时，自动改用在线 API 问大模型 */
+    public boolean wikiQaApiFallback = true;
+    /** 降级优先级：api=先问在线 AI，web=先从网上搜网页（答不上来时另一条作后备） */
+    public String wikiQaFallbackOrder = "api";
+    /** 识图方式：auto=两路融合；ocr=只读游戏内文字；vision=只用视觉模型 */
+    public String visionMode = "auto";
+    /**
+     * 「模型选择」页的 OCR 选项：读游戏内存里的 Component 文字（任务/BOSS/NPC 名），
+     * 零模型、零显存、零下载。识图时与视觉模型结果两路融合、互相印证。
+     * 选中纯文本模型时，只有打开它视觉功能才可用；视觉版则可只用视觉、也可叠加它更准。
+     */
+    public boolean ocrEnabled = false;
+    /**
+     * OCR 读内存时扫描周围实体的半径（格）：16/24/32/48。
+     * 越大能读到更远的 NPC/掉落物，但每帧扫实体开销略增；建议 24，性能不足改 16。
+     */
+    public int ocrRadius = 24;
+    /**
+     * 「模型选择」页选中的 Ollama 已装模型名（玩家自己 pull 的、没有 zip 包的模型）。
+     * 为空表示用内置模型包（{@link #modelPack}）里的模型。
+     */
+    public String activeModel = "";
+    /**
+     * Wiki 侧边面板位置：拖拽定位得到的左上角像素坐标。
+     * x<0 表示还没定位过，此时用 wikiQaCorner 的默认角。
+     */
+    public int wikiQaPosX = -1;
+    public int wikiQaPosY = -1;
+    /** 拖拽定位时的屏幕分辨率，用于在不同分辨率下按比例缩放位置 */
+    public int wikiQaPosScreenW = 0;
+    public int wikiQaPosScreenH = 0;
+    /** 默认停靠角（未拖拽定位时）：0=左上 1=右上 2=左下 3=右下 */
+    public int wikiQaCorner = 1;
+    /** 默认距边缘像素（未拖拽定位时） */
+    public int wikiQaMargin = 8;
+    /** Wiki 侧边面板宽度 */
+    public int wikiQaWidth = 260;
+    /** Wiki 侧边面板高度占屏幕高度的比例（0.3~0.9） */
+    public double wikiQaHeightRatio = 0.38;
     /**
      * 句中术语替换：把句子里的术语用占位符锁成固定译名。
      * 关掉后模型自由翻译整句（语序更自然，但 Purse→钱包 这类固定叫法会变成模型自己猜）。
@@ -135,6 +206,14 @@ public class ModConfig {
     public int translationThreads = 1;
 
     /**
+     * 本地模型推理用的 CPU 线程数（Ollama num_thread）。0 = 自动（Ollama 按物理核心数自己定，
+     * 通常是核心数，容易把大核占满）。对混合架构 CPU（如 Intel HX 系列 6 大核+8 小核），
+     * 显式设成 4~6 可给系统实时音频（杜比音效）/游戏主线程留核，避免被推理线程挤爆；
+     * 设更大则翻译更快但 CPU 占用更高。改动后重启服务生效。
+     */
+    public int localCpuThreads = 0;
+
+    /**
      * 在线 API 的翻译线程数，和 {@link #translationThreads} 完全独立。
      *
      * <p>本地受显存和「单模型一次只能跑一路推理」限制，1~4 就到顶了；
@@ -145,6 +224,13 @@ public class ModConfig {
 
     /** 单次翻译请求超时(毫秒) */
     public int timeoutMs = 20000;
+
+    /**
+     * 本地模型上下文长度（num_ctx）。0 = 用默认（桌面 1536 / 手机 512）。
+     * 调大能容纳 Wiki 问答的长资料、减少小模型「复读 A」；
+     * 但 KV 缓存按 token 线性占显存，且改了要重启模型服务（约 2~5 秒）。
+     */
+    public int localNumCtx = 0;
 
     /**
      * 本地模型是否开启思考（Ollama 的 {@code think} 参数）。

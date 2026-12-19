@@ -68,6 +68,18 @@ public abstract class HudMixin {
         } finally {
             TranslationHelper.endSelfDraw();
         }
+        // Wiki 问答浮层（世界内、无 Screen）：画完整面板（含输入框/按钮），
+        // 保证面板打开期间 UI 始终一致——不因退回浮层而让按钮"消失"。
+        // 有别的 Screen（物品栏等）时改由 WikiOverlayDrawMixin 画在该 Screen 之上，
+        // 交互态（面板自己就是 Screen）由面板自身画——这样三处互不重复。
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+        if (mc != null && mc.gui.screen() == null) {
+            int mx = (int) mc.mouseHandler.getScaledXPos(mc.getWindow());
+            int my = (int) mc.mouseHandler.getScaledYPos(mc.getWindow());
+            com.tongyongfanyi.config.WikiQaScreen.drawFloating(
+                    graphics, mc.getWindow().getGuiScaledWidth(), mc.getWindow().getGuiScaledHeight(),
+                    mx, my, deltaTracker.getGameTimeDeltaTicks(), true);
+        }
     }
 
     private static Component statusLine(ModConfig config, TranslationManager manager) {

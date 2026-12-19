@@ -63,6 +63,7 @@ public final class BundledRuntime {
     private static final String MARKER = ".payload.ok";
     private static final String RUNTIME_MARKER = ".runtime.ok";
     private static final String MODELS_MARKER = ".models.ok";
+    /** 独立识图/OCR 模型包的解包标记（与翻译模型分开，换其中一个不会重解另一个） */
 
     public enum State {
         /** 还没开始 */
@@ -104,8 +105,40 @@ public final class BundledRuntime {
      * <p>注意这个值必须全局统一：Ollama 发现 num_ctx 变了会销毁 llama-server 重新加载，
      * 实测每次 2.3~5 秒。所以所有请求（预热、术语、整句）都调这一个方法取。
      */
+    /** 设置页可改的上下文长度；<=0 表示用默认 NUM_CTX。所有请求统一读这里。 */
+    private static volatile int configuredNumCtx = 0;
+
+    /** 由 boot 在启动时从配置读入；设置页改了要重启服务才生效。 */
+    public static void setConfiguredNumCtx(int v) {
+        configuredNumCtx = v > 0 ? v : 0;
+    }
+
     public static int numCtx() {
+        if (configuredNumCtx > 0) {
+            return configuredNumCtx;
+        }
         return RuntimePacks.isAndroid() ? 512 : NUM_CTX;
+    }
+
+    /**
+     * 本地推理的 CPU 线程数（Ollama num_thread）。0 = 自动（Ollama 按物理核心数定，
+     * 混合架构 CPU 上会把大核占满，可能挤掉杜比音效这类实时音频）。
+     * 由 boot 从配置读入；所有请求统一用它，避免线程数不一致导致 runner 反复重建。
+     */
+    private static volatile int configuredCpuThreads = 0;
+
+    public static void setConfiguredCpuThreads(int v) {
+        configuredCpuThreads = v > 0 ? v : 0;
+    }
+
+    /** >0 时调用方把 num_thread 写进 options；0 表示不写，让 Ollama 自己决定 */
+    public static int cpuThreads() {
+        return configuredCpuThreads;
+    }
+
+    /** 给手写 JSON 的预热请求拼 num_thread 片段；0 返回空串 */
+    private static String numThreadJson() {
+        return configuredCpuThreads > 0 ? ",\"num_thread\":" + configuredCpuThreads : "";
     }
 
     private static volatile State state = State.IDLE;
@@ -347,7 +380,7 @@ public final class BundledRuntime {
             boolean recovered = false;
             try {
                 // 1) 卸载：让 Ollama 销毁卡死的 llama-server / CUDA 上下文
-                String unload = "{\"model\":\"" + modelName() + "\",\"prompt\":\"\","
+                String unload = "{\"model\":\"" + effectiveModelName() + "\",\"prompt\":\"\","
                         + "\"stream\":false,\"keep_alive\":\"0\",\"options\":{\"num_ctx\":" + numCtx() + "}}";
                 HttpResponse<String> r = HTTP.send(HttpRequest.newBuilder(
                                 URI.create(baseUrl() + "/api/generate"))
@@ -359,9 +392,9 @@ public final class BundledRuntime {
 
                 // 2) 主动预热：把 11~12 秒的加载成本放在后台消化，
                 //    而不是让玩家的翻译请求去承担（那样必然又超时一轮）。
-                String warm = "{\"model\":\"" + modelName() + "\",\"prompt\":\"ok\","
+                String warm = "{\"model\":\"" + effectiveModelName() + "\",\"prompt\":\"ok\","
                         + "\"stream\":false,\"keep_alive\":\"60m\","
-                        + "\"options\":{\"num_predict\":1,\"num_ctx\":" + numCtx() + "}}";
+                        + "\"options\":{\"num_predict\":1,\"num_ctx\":" + numCtx() + numThreadJson() + "}}";
                 HttpResponse<String> w = HTTP.send(HttpRequest.newBuilder(
                                 URI.create(baseUrl() + "/api/generate"))
                                 .header("Content-Type", "application/json")
@@ -498,7 +531,7 @@ public final class BundledRuntime {
             return;
         }
         try {
-            String body = "{\"model\":\"" + modelName() + "\",\"prompt\":\"\",\"stream\":false,"
+            String body = "{\"model\":\"" + effectiveModelName() + "\",\"prompt\":\"\",\"stream\":false,"
                     + "\"keep_alive\":\"0\",\"options\":{\"num_ctx\":" + numCtx() + "}}";
             HttpResponse<String> r = HTTP.send(HttpRequest.newBuilder(
                             URI.create(baseUrl() + "/api/generate"))
@@ -525,6 +558,28 @@ public final class BundledRuntime {
         return loadModelProps().getProperty("name", "qwen2.5:0.5b");
     }
 
+    /**
+     * 当前实际用于翻译的模型名：玩家在「模型选择」页选了 Ollama 已装模型时为它，
+     * 否则是内置模型包的模型。自愈卸载/预热、闲置释放都要操作这个，避免选了新模型却
+     * 还在卸载/预热旧的内置模型。
+     */
+    private static volatile String activeModelOverride = "";
+    private static volatile boolean apiBackendOverride = false;
+
+    public static void setActiveModel(String model, boolean apiBackend) {
+        activeModelOverride = model == null ? "" : model.trim();
+        apiBackendOverride = apiBackend;
+    }
+
+    public static String effectiveModelName() {
+        return activeModelOverride.isEmpty() ? modelName() : activeModelOverride;
+    }
+
+    /** API 模式不跑本地 Ollama，跳过本地模型的卸载/预热 */
+    public static boolean skipLocalModelOps() {
+        return apiBackendOverride;
+    }
+
     /** API 模式下的模型名（HUD/设置页显示）；本地模式为空 */
     private static volatile String apiModelLabel = "";
 
@@ -539,6 +594,26 @@ public final class BundledRuntime {
             return "API · " + api;
         }
         return loadModelProps().getProperty("label", "内置模型");
+    }
+
+    /**
+     * 当前模型是不是翻译专用（Wiki 问答只提醒、不禁用时用来决定是否弹提示）。
+     *
+     * <p>判定依据：模型名 / 标签里出现 {@code hymt / translate / nllb / opus-mt / 翻译}
+     * 这些关键词就认为是翻译专用。对话模型（Qwen、DeepSeek、Claude、MiMo…）返回 false。
+     * API 模式用玩家填的模型名，本地模式用 model.properties 的 name + label。
+     */
+    public static boolean translationOnlyModel() {
+        String api = apiModelLabel;
+        String name = (api != null && !api.isEmpty())
+                ? api
+                : loadModelProps().getProperty("name", "") + " " + loadModelProps().getProperty("label", "");
+        if (name == null || name.isBlank()) {
+            return false;   // 认不出来就当对话模型，宁可不提醒
+        }
+        String n = name.toLowerCase(java.util.Locale.ROOT);
+        return n.contains("hymt") || n.contains("translate") || n.contains("nllb")
+                || n.contains("opus-mt") || n.contains("翻译");
     }
 
     /** 是否能用上模型：代码包自带 payload（旧单包）或 mods 里有通用模型包 */
@@ -728,8 +803,14 @@ public final class BundledRuntime {
     }
 
     /**
-     * 清掉以前遗留的孤儿 llama-server（只认命令行里带我们模型目录的那些，
-     * 不会误杀玩家自己开的 ollama）。
+     * 清掉以前崩溃遗留的整套孤儿运行时（ollama.exe + 它的 llama-server.exe）。
+     *
+     * <p>只认命令行里带我们模型目录（tongyongfanyi）的 llama-server，且必须确认
+     * 「父 ollama 的父进程已经不存在」——也就是整条父进程链断了，才算崩溃孤儿。
+     * 这样绝不会误杀玩家当前游戏正在用的那套（它的 ollama 父进程是游戏 javaw，还活着），
+     * 也不会碰玩家自己开的桌面 Ollama（它的模型路径不含 tongyongfanyi）。
+     *
+     * <p>旧版只杀 llama-server 子进程、留下 ollama.exe 父进程继续占内存；这版连父进程一起清。
      */
     public static int cleanupOrphans() {
         // 这套清理是 Windows 专用的（PowerShell + Win32_Process）。
@@ -738,15 +819,36 @@ public final class BundledRuntime {
         if (!"windows".equals(RuntimePacks.currentPlatform())) {
             return 0;
         }
+        // 逐行说明：
+        // 1) 找出命令行带 tongyongfanyi 的 llama-server（我们模型包的特征）。
+        // 2) 取它的父 ollama.exe，再看 ollama 的父进程还在不在。
+        // 3) 只有「ollama 的父进程已不存在」= 崩溃孤儿，才把这对父子一起 Stop-Process。
+        //    当前游戏的 ollama 父进程是 javaw（活着），因此被跳过，不会误杀。
+        String ps = "$targets=@(); "
+                + "$srv=Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" | "
+                + "Where-Object { $_.CommandLine -like '*tongyongfanyi*' }; "
+                + "foreach($s in $srv){ "
+                + "  $par=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$s.ParentProcessId); "
+                + "  if($par -and $par.Name -eq 'ollama.exe'){ "
+                + "    $gp=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$par.ParentProcessId); "
+                + "    if(-not $gp){ $targets+=$par.ProcessId; $targets+=$s.ProcessId } "
+                + "  } else { $targets+=$s.ProcessId } "
+                + "}; "
+                + "$uniq=@($targets | Select-Object -Unique); "
+                + "foreach($id in $uniq){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; "
+                + "$uniq.Count";
         try {
-            Process p = new ProcessBuilder("powershell", "-NoProfile", "-Command",
-                    "Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" | "
-                            + "Where-Object { $_.CommandLine -like '*tongyongfanyi*' } | "
-                            + "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }")
+            Process p = new ProcessBuilder("powershell", "-NoProfile", "-Command", ps)
                     .redirectErrorStream(true).start();
             String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-            p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
-            return (int) out.lines().filter(l -> l.trim().matches("\\d+")).count();
+            p.waitFor(20, java.util.concurrent.TimeUnit.SECONDS);
+            String last = "";
+            for (String line : out.lines().toList()) {
+                if (line.trim().matches("\\d+")) {
+                    last = line.trim();
+                }
+            }
+            return last.isEmpty() ? 0 : Integer.parseInt(last);
         } catch (Exception e) {
             LOGGER.warn("清理孤儿进程失败: {}", e.toString());
             return -1;
@@ -754,6 +856,10 @@ public final class BundledRuntime {
     }
 
     private static void boot(ModConfig config) {
+        // 上下文长度必须在任何 numCtx() 调用前定好（预热/请求都读它）
+        setConfiguredNumCtx(config == null ? 0 : config.localNumCtx);
+        // CPU 推理线程数同理，所有请求统一用它
+        setConfiguredCpuThreads(config == null ? 0 : config.localCpuThreads);
         try {
             // 在线 API 模式：不启动任何本地进程，也不解包模型。
             // 状态行、HUD 只需要知道「现在是 API 模式，用的是哪个模型」。
@@ -789,8 +895,13 @@ public final class BundledRuntime {
             error = "";
             gpuActive = false;
             gpuFallback = false;
+            // 先清崩溃残留，再探测可复用的服务。
+            // cleanupOrphans 只杀「父进程链断裂」的孤儿（上次崩溃留下的整套 ollama+llama-server），
+            // 不会碰玩家自己开的 Ollama（父进程还活着），所以提前到探测之前是安全的：
+            // 否则残留若占着探测端口，会被误当成"已有服务"直接复用，永远清不掉。
+            cleanupOrphans();
+            percent = -1;
             // 已经有 Ollama 在跑（桌面常驻服务 / 手机 Termux）就直接用，不再起第二个。
-            // 这一步在 cleanupOrphans 之前：如果是别人的服务，它的 llama-server 不能被杀。
             String running = probeRunningOllama();
             if (running != null) {
                 port = running;
@@ -808,9 +919,6 @@ public final class BundledRuntime {
                 LOGGER.info("复用已在运行的本机 Ollama：端口 {} | 模型 {}", port, modelName());
                 return;
             }
-            // 上次异常退出可能留下孤儿 llama-server（占着显存和端口），先扫一遍
-            cleanupOrphans();
-            percent = -1;
 
             Path root = FabricLoader.getInstance().getGameDir().resolve("tongyongfanyi");
             Files.createDirectories(root);
@@ -990,26 +1098,26 @@ public final class BundledRuntime {
                 ? "md-" + modelName() + "-" + pack.zip().toFile().length()
                 + "-" + pack.zip().toFile().lastModified()
                 : modVersion() + "-" + modelName() + "-models";
-        if (markerMatches(marker, want)) {
-            return;
-        }
-        boolean done = false;
-        if (pack != null && pack.hasModelsZip()) {
-            try (ZipFile z = ModelPacks.open(pack)) {
-                unzipStreamEntry(z, MODELS_ZIP, null, root);
+        if (!markerMatches(marker, want)) {
+            boolean done = false;
+            if (pack != null && pack.hasModelsZip()) {
+                try (ZipFile z = ModelPacks.open(pack)) {
+                    unzipStreamEntry(z, MODELS_ZIP, null, root);
+                    done = true;
+                }
+            }
+            if (!done && selfPayloadPresent()) {
+                unzipJarEntry(PAYLOAD, "models/", root);
                 done = true;
             }
+            if (!done) {
+                throw new IOException("模型包里缺少 " + MODELS_ZIP + "（"
+                        + (pack == null ? "没有找到模型包" : pack.label()) + "）");
+            }
+            Files.writeString(marker, want, StandardCharsets.UTF_8);
+            LOGGER.info("已解出内置模型: {}", modelName());
         }
-        if (!done && selfPayloadPresent()) {
-            unzipJarEntry(PAYLOAD, "models/", root);
-            done = true;
-        }
-        if (!done) {
-            throw new IOException("模型包里缺少 " + MODELS_ZIP + "（"
-                    + (pack == null ? "没有找到模型包" : pack.label()) + "）");
-        }
-        Files.writeString(marker, want, StandardCharsets.UTF_8);
-        LOGGER.info("已解出内置模型: {}", modelName());
+        // 视觉版就是选中的这个模型包（自带 projector），没有独立识图包要额外解包。
     }
 
     private static String modVersion() {
@@ -1117,10 +1225,10 @@ public final class BundledRuntime {
                     HttpRequest.newBuilder(URI.create(baseUrl() + "/api/tags"))
                             .timeout(Duration.ofSeconds(10)).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
-            if (r.statusCode() == 200 && r.body().contains("\"" + modelName() + "\"")) {
+            if (r.statusCode() == 200 && r.body().contains("\"" + effectiveModelName() + "\"")) {
                 return;
             }
-            throw new IOException("模型 " + modelName() + " 没有被本地服务识别（模型目录可能不完整）");
+            throw new IOException("模型 " + effectiveModelName() + " 没有被本地服务识别（模型目录可能不完整）");
         } catch (IOException e) {
             throw e;
         } catch (Exception e) {
@@ -1149,7 +1257,7 @@ public final class BundledRuntime {
      * @return 可用服务的端口字符串；没有则 null
      */
     private static String probeRunningOllama() {
-        String want = modelName();
+        String want = effectiveModelName();
         if (want == null || want.isBlank()) {
             return null;
         }
@@ -1383,8 +1491,9 @@ public final class BundledRuntime {
     private static void warmUp() {
         // 预热就必须按翻译请求的参数加载（num_ctx 一致），否则预热出来的 runner
         // 和第一条真实翻译的配置不匹配，Ollama 会再加载一次 —— 启动后第一句要等 3 秒就是这么来的。
-        String body = "{\"model\":\"" + modelName() + "\",\"prompt\":\"ok\",\"stream\":false,"
-                + "\"keep_alive\":\"60m\",\"options\":{\"num_predict\":1,\"num_ctx\":" + numCtx() + "}}";
+        String body = "{\"model\":\"" + effectiveModelName() + "\",\"prompt\":\"ok\",\"stream\":false,"
+                + "\"keep_alive\":\"60m\",\"options\":{\"num_predict\":1,\"num_ctx\":" + numCtx()
+                + numThreadJson() + "}}";
         boolean warmed = false;
         try {
             HTTP.send(HttpRequest.newBuilder(URI.create(baseUrl() + "/api/generate"))

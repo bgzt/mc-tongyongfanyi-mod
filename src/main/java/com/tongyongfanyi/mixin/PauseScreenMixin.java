@@ -35,7 +35,7 @@ public abstract class PauseScreenMixin extends Screen {
         }
         Button button = Button.builder(I18n.c("menu.button"), b -> {
                     if (this.minecraft != null) {
-                        this.minecraft.setScreenAndShow(new SettingsScreen(
+                        this.minecraft.gui.setScreen(new SettingsScreen(
                                 mod.getConfig(), mod.getConfigManager(), mod.getTranslationManager(), this));
                     }
                 })

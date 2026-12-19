@@ -21,7 +21,7 @@ import java.util.Set;
  * 「完成」按钮统一提交 —— 和优先级、SkyBlock 子页面行为一致。
  */
 public class BackendScreen extends BaseSettingsScreen {
-    private static final int FIELD_W = 230;
+    private static final int FIELD_W = 180;
     private static final int FIELD_H = 20;
     private static final int ROW_GAP = 26;
     private static final int HEADER_GAP = 22;
@@ -247,7 +247,7 @@ public class BackendScreen extends BaseSettingsScreen {
         if (minecraft == null) {
             return;
         }
-        minecraft.setScreenAndShow(new ModelPickScreen(
+        minecraft.gui.setScreen(new ModelPickScreen(
                 I18n.t("title.model_pick"), models, draft.apiModel, this, picked -> {
                     draft.apiModel = picked;
                     dirty.add("apiModel");

@@ -7,10 +7,20 @@ version = project.mod_version
 group = project.maven_group
 
 // ---------------------------------------------------------------------------
-// 发行变体：-Pbundle=qwen35q4 | qwen35q8 | qwen35b2 | hymt | none
+// 发行变体：-Pbundle=qwen35v08 | qwen35v2b | qwen35v4b | qwen35q4 | qwen35q3 | qwen35q8 | qwen35b2 | hymt | none
 // ---------------------------------------------------------------------------
 // 各变体共用同一份代码，区别只在 jar 里内置哪个模型；none 用于开发时快速构建（不带模型和运行时）。
+// 视觉版（翻译 + 识图合一）：Qwen3.5 0.8B / 2B 的 Q4_K_M 量化 + projector 视觉塔，
+// 来自 Ollama 社区 nikspence/jev-vision-*:Q4_K_M（Apache-2.0，继承 Qwen3.5）。
+// 选它做翻译主模型即可同时获得识图能力；识图时再叠加「真 OCR 读游戏内文字」两路融合。
 def variants = [
+	// 注意 tag 必须等于 id 冒号后的名字：Ollama 按 manifest 文件名(repo/tag)推导模型名，
+	// 写成 qwen35-0.8b 会让服务识别成 tyfy-qwen35v:qwen35-0.8b，而代码请求 tyfy-qwen35v:0.8b -> 404。
+	qwen35v08: [suffix: 'qwen35-vision-0.8b', id: 'tyfy-qwen35v:0.8b', label: 'Qwen3.5 0.8B Vision (Q4)', tag: '0.8b', repo: 'tyfy-qwen35v'],
+	qwen35v2b: [suffix: 'qwen35-vision-2b',    id: 'tyfy-qwen35v:2b',   label: 'Qwen3.5 2B Vision (Q4)',   tag: '2b',   repo: 'tyfy-qwen35v'],
+	// 4B 官方 vision（Ollama 库 qwen3.5:4b，Q4_K_M + clip projector，原生 vision/tools/thinking，Apache-2.0）。
+	// 源 manifest 从官方 qwen3.5/4b 复制成 tyfy-qwen35v/4b 别名（指向同一批 blob），tag=4b 与 id 一致。
+	qwen35v4b: [suffix: 'qwen35-vision-4b',    id: 'tyfy-qwen35v:4b',   label: 'Qwen3.5 4B Vision (Q4)',   tag: '4b',   repo: 'tyfy-qwen35v'],
 	qwen35q4: [suffix: 'qwen35-q4',    id: 'tyfy-qwen35:0.8b', label: 'Qwen3.5 0.8B (Q4)', tag: '0.8b', repo: 'tyfy-qwen35'],
 	// Q3：同参数下比 Q4 再小 ~60MB，手机上内存更宽裕；质量略降，适合低配设备
 	qwen35q3: [suffix: 'qwen35-q3',    id: 'tyfy-qwen35:0.8b-q3', label: 'Qwen3.5 0.8B (Q3)', tag: '0.8b-q3', repo: 'tyfy-qwen35'],

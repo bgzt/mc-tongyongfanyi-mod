@@ -68,6 +68,15 @@ public final class ApiModels {
         return u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]");
     }
 
+    /**
+     * API 是否"配置齐全可以用"：有密钥，或本地回环地址，或 Ollama 协议（不需鉴权）。
+     * BackendScreen 和 Wiki 问答智能降级共用这个判断——没配置就不发请求。
+     */
+    public static boolean isReady(String baseUrl, String protocol) {
+        return ApiKeyStore.hasKey() || isLoopback(baseUrl)
+                || PROTOCOL_OLLAMA.equalsIgnoreCase(protocol);
+    }
+
     public static String defaultBase(String provider) {
         return switch (provider == null ? "" : provider) {
             case PROVIDER_MIMO -> MIMO_BASE;

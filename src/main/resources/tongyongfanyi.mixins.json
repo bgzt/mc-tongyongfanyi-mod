@@ -16,11 +16,13 @@
     "BookViewScreenMixin",
     "PauseScreenMixin",
     "ChatComponentAccessor",
-    "InputChatScreenMixin",
-    "InputSignScreenMixin",
-    "InputBookScreenMixin",
-    "InputAnvilScreenMixin",
-    "InputCommandBlockScreenMixin"
+    "EditBoxConfirmMixin",
+    "InputBubbleClickMixin",
+    "WikiOverlayMixin",
+    "WikiOverlayScreenKeyMixin",
+    "WikiOverlayDrawMixin",
+    "FullFrameCaptureMixin",
+    "WorldCaptureMixin"
   ],
   "injectors": {
     "defaultRequire": 1

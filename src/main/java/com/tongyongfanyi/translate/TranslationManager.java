@@ -92,6 +92,8 @@ public class TranslationManager {
     /** 优先级队列线程池：聊天(高优先级)先翻，其余批量文字并行处理 */
     private final ThreadPoolExecutor executor;
     private volatile OllamaNativeTranslator translator;
+    /** Wiki 问答降级用的独立 API 客户端（与翻译后端解耦，懒创建） */
+    private volatile OllamaNativeTranslator qaApiTranslator;
     private final Map<String, String> memoryCache;
     /** 磁盘缓存持久化路径 */
     private final Path diskCachePath;
@@ -745,6 +747,36 @@ public class TranslationManager {
     /** 等级罗马数字（I / III / XIV）：本来就该保留，不算漏翻 */
     private static final Pattern ROMAN_ONLY = Pattern.compile("[IVXLCDM]{1,5}");
 
+    /**
+     * 文本里还有没有「真正需要送模型翻译」的英文词。
+     *
+     * <p>给含中文的句子用：中文里只混了品牌/缩写/命令名（Hypixel、Minecraft、
+     * Skyblocker、/show）时，送英译中模型只会原样返回或翻坏，重试 5 次后进 30 分钟冷却——
+     * 日志里的「来自 Hypixel」「Skyblocker 有新的更新！」「使用 /show 命令将物品链接到聊天中。」
+     * 都是这么白跑 5 次的。
+     */
+    public static boolean hasTranslatableLatin(String s) {
+        if (s == null) {
+            return false;
+        }
+        // 斜杠命令名不翻：/show、/visit、/coopadd …
+        String body = s.replaceAll("(?<![A-Za-z])/[A-Za-z][A-Za-z0-9_]*", " ");
+        Matcher m = Pattern.compile("[A-Za-z]{2,}").matcher(body);
+        while (m.find()) {
+            String w = m.group();
+            String low = w.toLowerCase(Locale.ROOT);
+            boolean upper = w.equals(w.toUpperCase(Locale.ROOT));
+            if (upper && (w.length() <= 3 || TextRules.isUpperAbbrev(w))) {
+                continue;   // 缩写/标签（VIP、XP、NEW、AB）
+            }
+            if (KEEP_WORDS.contains(low) || Glossary.isPreservedEnglish(low)) {
+                continue;   // 品牌名（Hypixel、Minecraft、Skyblocker）
+            }
+            return true;
+        }
+        return false;
+    }
+
     public String cached(String text) {
         String key = text == null ? null : cacheKey(text);
         if (key != null && text.length() <= 400) {
@@ -812,9 +844,19 @@ public class TranslationManager {
         }
         // 旧缓存里 Piercing I → 穿透 我 这类等级误译，读取时就修正，不用手动清缓存
         String fixed = fixRomanI(text, clean);
+        // 旧版 fixRomanI 误伤：代词「我」被替换成了 I（「但I总是先打他」「知道I是谁」），
+        // 这些 I 后面紧跟汉字，按「我」还原；等级 I 后面是标点/分段标记/结尾，不会被动到。
+        fixed = healPronounI(fixed);
+        // 旧缓存里分段标记被吞/被译成「第 1 个」的污染条目当作未命中，触发重翻
+        if (!segmentMarksIntact(text, fixed)) {
+            return null;
+        }
+        fixed = fixSegmentedTerms(text, fixed);
         // 缓存键里的数字是归一化的（见 cacheKey），这里把当前真实的数值填回去：
         // 金币/血量/时间每变一次都算同一句话，避免同一条计分板被反复重翻。
         String result = fillNumbers(text, fixed);
+        // 旧缓存里「#x → #倍」（把数量 6 个译成 6 倍）读取时直接纠正，不用等重翻
+        result = fixQuantityX(text, result);
         // 术语补全已经在上面的 repair 里做过一次；fillNumbers / fixRomanI 只动数字和
         // 单个罗马数字，不会带进新的英文单词，这里不再重复跑一遍大正则（每帧几百次，
         // 重复跑正是「翻译卡卡的」隐形开销）。
@@ -926,6 +968,30 @@ public class TranslationManager {
         return sb.toString();
     }
 
+    /** 原文里的「数字+x」数量写法（3x / 160x / #x）；不含 1.25x 这类倍率（后面另有语境过滤） */
+    private static final Pattern QUANTITY_NX = Pattern.compile(
+            "(?<![A-Za-z0-9.])\\d+(?:,\\d{3})*\\s?x(?![A-Za-z0-9])");
+
+    /**
+     * 「3x Refined Diamond」「160x 附魔钛」里的 x 是数量（个/件），1.8B 经常把它
+     * 翻成「3倍」——缓存里实测 98 条「6倍精炼的钻石」「26倍[MVP+]」「2倍羽毛」。
+     * 原文是「数字+x」数量结构、译文却出现「N倍」时，纠回「N个」。
+     *
+     * <p>乘数语境（Multiplier / 倍率）不动：只有原文里真的出现 quantity 的 Nx 才修。
+     */
+    private static String fixQuantityX(String source, String translated) {
+        if (source == null || translated == null || translated.indexOf('倍') < 0) {
+            return translated;
+        }
+        if (translated.contains("倍率") || source.toLowerCase(java.util.Locale.ROOT).contains("multipl")) {
+            return translated;
+        }
+        if (!QUANTITY_NX.matcher(source).find()) {
+            return translated;
+        }
+        return translated.replaceAll("(\\d[\\d,]*)\\s*倍", "$1个");
+    }
+
     /**
      * 缓存键带上语言对：换了目标语言之后，旧语言的译文不能再命中，
      * 否则会出现「改成英文了但显示的还是中文」这种怪事。
@@ -946,46 +1012,287 @@ public class TranslationManager {
     private static final Pattern CJK = Pattern.compile("[\\u4e00-\\u9fa5]");
 
     /** 这次结果算不算「没翻」：空、原样抄回、或者目标中文却一个汉字都没有 */
-    /** 罗马数字等级：Growth I / Piercing I / ◆ Lava Rune I —— 前面是一个大写开头的英文词 */
+    /** 罗马数字等级：Growth I / Piercing I / ◆ Lava Rune I —— 前面是一个大写开头的英文词。
+     *
+     * <p>关键限制：I 后面不能紧跟字母/撇号（I'm、I've、II），也不能是「空格 + 英文单词」。
+     * 这样 "But I always…"、"All I do…"、"WHO I AM"、"SECOND I'M…" 这些**代词 I**
+     * 都不会被当成等级 —— 之前它们都会命中并把译文里的「我」换成 I（缓存里
+     * 「但I总是先打他」「I只说些话」「有时候I会想」就是这么来的）。
+     * 等级 I 通常是名称结尾：后面是标点、[N] 标记或行尾。 */
     private static final Pattern ROMAN_I = Pattern.compile(
-            "(?:[A-Z][A-Za-z'\\-]*\\s+)I(?![A-Za-z])");
+            "[A-Z][A-Za-z'\\-]*(?:\\s*\\[\\d+\\]\\s*|\\s+)I(?![A-Za-z'\\u2019])(?!\\s*[A-Za-z])");
 
     /**
      * 小模型常把等级里的罗马数字 I 当成英语第一人称代词译成「我」
-     * （Lapidary I → 宝石匠 我）。只在原文确实是「大写词 + I」等级时，
-     * 把译文里的「我」还原成 I；句首 / 小写字后的代词 I（I know、how much I care）
-     * 都不匹配，不会误伤。
+     * （Lapidary I → 宝石匠 我）。只在原文确实是「大写词 + 末尾 I」等级时，
+     * 把译文里**处于等级位置的「我」**（后面不是汉字的孤立「我」）还原成 I。
+     *
+     * <p>旧实现每次匹配都替换译文里**第一个**「我」，一旦句子里本来就有代词我
+     * （"behind me … Coal Collection I" → "在我身后…煤收藏 我"）就会把代词改坏。
+     * 现在从末尾倒着找「后面不是汉字的我」，等级句尾的那个才对得上；
+     * 像「但我总是」这种 我+汉字 的代词根本不在候选里。
      */
     private static String fixRomanI(String input, String output) {
         if (output == null || input == null || !output.contains("我")) {
             return output;
         }
         Matcher m = ROMAN_I.matcher(input);
-        String out = output;
+        int levels = 0;
         while (m.find()) {
-            int i = out.indexOf("我");
-            if (i < 0) {
+            levels++;
+        }
+        if (levels == 0) {
+            return output;
+        }
+        String out = output;
+        for (int n = 0; n < levels; n++) {
+            int pos = lastLevelWo(out);
+            if (pos < 0) {
                 break;
             }
-            out = out.substring(0, i) + "I" + out.substring(i + 1);
+            out = out.substring(0, pos) + "I" + out.substring(pos + 1);
         }
         return out;
     }
 
-    /** 中文译文里残留的悬空功能词：of 地下墓穴 / the 主城 村庄 / into 炖菜 */
+    /** 译文里最后一个「后面不是汉字」的「我」：等级 I 被译成「我」时的位置特征 */
+    private static int lastLevelWo(String s) {
+        for (int i = s.length() - 1; i >= 0; i--) {
+            if (s.charAt(i) != '我') {
+                continue;
+            }
+            if (i + 1 >= s.length()) {
+                return i;
+            }
+            char next = s.charAt(i + 1);
+            boolean han = next >= 0x4E00 && next <= 0x9FFF;
+            if (!han) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 旧版 fixRomanI 的误伤自愈：把译文里「紧跟汉字」的独立大写 I 还原成「我」。
+     *
+     * <p>旧版把 "But I always…"、"WHO I AM" 这类代词 I 也当成等级，把译文里的「我」
+     * 换成了 I，缓存里留下「但I总是先打他」「你到底知道I是谁吗」。这些被换错的 I
+     * 后面一定紧挨汉字；真正的等级 I 后面是标点、分段标记 [N] 或结尾（"训练 I！"），
+     * 所以按这个特征还原不会误伤等级。
+     */
+    private static final Pattern PRONOUN_I_BEFORE_HAN = Pattern.compile("(?<![A-Za-z])I(?=[\\u4e00-\\u9fff])");
+
+    private static String healPronounI(String s) {
+        if (s == null || s.indexOf('I') < 0) {
+            return s;
+        }
+        return PRONOUN_I_BEFORE_HAN.matcher(s).replaceAll("我");
+    }
+
+    /** 译文里凭空出现的「第 N 个」——分段标记 [N] 被模型当成序号翻译的典型痕迹 */
+    private static final Pattern ORDINAL_LEAK = Pattern.compile("第\\s*\\d+\\s*个");
+
+    /** 按出现顺序取出文本里的 [数字] 分段标记 */
+    private static java.util.List<String> segmentMarks(String s) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (s == null) {
+            return out;
+        }
+        Matcher m = ANY_SEGMENT.matcher(s);
+        while (m.find()) {
+            out.add(m.group());
+        }
+        return out;
+    }
+
+    /**
+     * 带 [N] 分段标记的整句：某一段原文恰好是术语表里的整词时，强制用术语表译名。
+     *
+     * <p>实测同一只怪在三行里被译成「蜥蜴」「蛇形爬行者」「蛇形龟」；段里就是整词
+     * {@code Snapping Turtle} 时不必让模型自由发挥，词表有固定译名（咬人海龟）就直接换掉。
+     */
+    private String fixSegmentedTerms(String source, String translated) {
+        if (source == null || translated == null || !source.contains("[")) {
+            return translated;
+        }
+        if (config.effectiveTarget() == null || !config.effectiveTarget().startsWith("zh")) {
+            return translated;
+        }
+        java.util.List<String> marks = segmentMarks(source);
+        if (marks.isEmpty()) {
+            return translated;
+        }
+        java.util.List<String> srcSegs = splitSegments(source, marks);
+        java.util.List<String> outSegs = splitSegments(translated, marks);
+        if (srcSegs == null || outSegs == null) {
+            return translated;
+        }
+        boolean changed = false;
+        for (int i = 0; i < marks.size(); i++) {
+            String key = srcSegs.get(i).trim();
+            if (key.isEmpty()) {
+                continue;
+            }
+            String want = Glossary.exact(key);
+            if (want == null || want.equalsIgnoreCase(key)) {
+                continue;
+            }
+            String cur = outSegs.get(i);
+            if (cur == null || cur.isBlank() || cur.contains(want)) {
+                continue;
+            }
+            // 保留段首尾空白（Hypixel 用空格居中/对齐），只换中间译文
+            int lead = 0;
+            while (lead < cur.length() && Character.isWhitespace(cur.charAt(lead))) {
+                lead++;
+            }
+            int tail = cur.length();
+            while (tail > lead && Character.isWhitespace(cur.charAt(tail - 1))) {
+                tail--;
+            }
+            outSegs.set(i, cur.substring(0, lead) + want + cur.substring(tail));
+            changed = true;
+        }
+        if (!changed) {
+            return translated;
+        }
+        int firstMark = translated.indexOf(marks.get(0));
+        StringBuilder sb = new StringBuilder();
+        if (firstMark > 0) {
+            sb.append(translated, 0, firstMark);
+        }
+        for (int i = 0; i < marks.size(); i++) {
+            sb.append(marks.get(i)).append(outSegs.get(i));
+        }
+        return sb.toString();
+    }
+
+    /** 按给定的 [N] 标记顺序切出各段正文（标记后到下一个标记前）；标记对不上返回 null */
+    private static java.util.List<String> splitSegments(String text, java.util.List<String> marks) {
+        java.util.List<Integer> starts = new java.util.ArrayList<>();
+        int from = 0;
+        for (String mk : marks) {
+            int p = text.indexOf(mk, from);
+            if (p < 0) {
+                return null;
+            }
+            starts.add(p);
+            from = p + mk.length();
+        }
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (int i = 0; i < starts.size(); i++) {
+            int a = starts.get(i) + marks.get(i).length();
+            int b = (i + 1 < starts.size()) ? starts.get(i + 1) : text.length();
+            out.add(text.substring(a, b));
+        }
+        return out;
+    }
+
+    /**
+     * 带 [N] 分段标记的原文，译文必须保留同一组标记（数量、编号、顺序都不能变）。
+     *
+     * <p>实测 4B 模型会把 {@code [0]+[1]3 [2]Snapping Turtle [3] Magic Find}
+     * 译成 {@code [0] 第 1 个 3 个 蛇形爬行者 [2] 魔法发现}：分段标记 [1] 被当成
+     * 序号译成「第 1 个」，标记没了却照样通过校验、写进缓存，聊天栏就显示成
+     * 「第 1 个 3 个蛇形爬行者 魔法发现」。这里把标记不符的译文判为坏结果重试。
+     */
+    private static boolean segmentMarksIntact(String source, String result) {
+        java.util.List<String> src = segmentMarks(source);
+        if (src.isEmpty()) {
+            return true;
+        }
+        if (result == null) {
+            return false;
+        }
+        if (ORDINAL_LEAK.matcher(result).find()) {
+            String low = source.toLowerCase(java.util.Locale.ROOT);
+            if (!low.contains("1st") && !low.contains("2nd") && !low.contains("3rd")
+                    && !low.contains("first") && !low.contains("second") && !low.contains("third")
+                    && !source.contains("第")) {
+                return false;
+            }
+        }
+        java.util.List<String> out = segmentMarks(result);
+        if (out.isEmpty()) {
+            // 一个标记都不剩：模型把整句当成纯文本翻了。译文内容可用，颜色交给
+            // 渲染层的对齐回填（renderChatBlock），比整句丢弃/卡在原文强。
+            return true;
+        }
+        // Google Cloud Translation 文档明确说明：HTML 标记在输出里的顺序可能与输入不同
+        // （译文语序重排会把标记带着换位）。所以只要求「标记集合一致」——
+        // 数量、编号都不能少，顺序可以跟着语序走。
+        // renderSegmented 是按标记编号取原段样式的，顺序变了颜色依然对得上。
+        java.util.List<String> a = new java.util.ArrayList<>(src);
+        java.util.List<String> b = new java.util.ArrayList<>(out);
+        java.util.Collections.sort(a);
+        java.util.Collections.sort(b);
+        return a.equals(b);
+    }
+
+    /**
+     * Edge 式回退：带 {@code [N]} 分段标记的整句译文被模型改坏时，把标记全部去掉、
+     * 按纯文本整句再翻一次。颜色不靠模型记标记，改由渲染层按锚点/比例回填。
+     *
+     * @param payload 已做网址/术语保护、带 [N] 标记的模型输入
+     * @return 可用的纯文本译文；翻不出来或仍有残留/标记则返回 null
+     */
+    private String retryChatPlain(String payload, List<String> urls,
+                                  Glossary.Guard guard, Glossary.Pre pre) {
+        if (payload == null) {
+            return null;
+        }
+        String plain = ANY_SEGMENT.matcher(payload).replaceAll("")
+                .replaceAll(" {2,}", " ").trim();
+        if (plain.isEmpty() || plain.equals(payload)) {
+            return null;
+        }
+        try {
+            List<String> chunks = splitChunks(plain, CHUNK_CHARS);
+            StringBuilder sb = new StringBuilder(plain.length() + 16);
+            for (String chunk : chunks) {
+                sb.append(translator.translate(chunk, config.sourceLanguage, config.effectiveTarget()));
+            }
+            String out = sb.toString();
+            out = Glossary.restore(out, guard);
+            out = Glossary.restorePre(out, pre);
+            out = restoreUrls(out, urls);
+            if (looksMangled(out) || !segmentMarks(out).isEmpty()
+                    || looksUntranslated(plain, out) || residualTooHigh(plain, out)) {
+                return null;
+            }
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 中文译文里残留的悬空功能词：of 地下墓穴 / into 炖菜 / and 剩余。
+     *
+     * <p>独立冠词 a / an / the 刻意<b>不</b>放进来：小模型常把原文的冠词原样留在
+     * 中文译文里（{@code A Chocolate Supper Egg has appeared!} →
+     * {@code 霍皮蒂寻蛋 A 巧克力晚餐 鸡蛋 出现了！}），这并不代表「半翻」。
+     * 若把冠词当成致命残留，整条正确译文会被判失败、不写缓存，重试 5 次后进
+     * 30 分钟冷却，界面只剩术语兜底的半英文 —— 正是这次的现状。
+     * 冠词由 {@link Glossary#repair} 的 DANGLING_WORD 在写缓存/显示前清掉即可。
+     */
     private static final Pattern DANGLING_EN = Pattern.compile(
-            "(?<![A-Za-z])(?:of|the|into|and|to|for|from|with|in|on|by|a|an)(?![A-Za-z])",
+            // into 也刻意移除：进厅公告「X slid into the lobby!」模型常只翻 lobby，
+            // 输出「X slid into the 大厅!」。into/the 是冠/介词的原文残留，
+            // 整句中文其实能读懂，不该因此判死、不写缓存、再进 30 分钟冷却。
+            "(?<![A-Za-z])(?:of|and|to|for|from|with|in|on|by)(?![A-Za-z])",
             Pattern.CASE_INSENSITIVE);
 
     private static boolean hasDanglingEnglish(String s) {
         if (s == null) {
             return false;
         }
-        // 颜色码必须先剥掉：§a / §c / §e 里的字母会被 DANGLING_EN 当成英文冠词 a，
+        // 颜色码必须先剥掉：§a / §c / §e 里的字母会被 DANGLING_EN 当成英文虚词，
         // 于是「显示模式 §a[」这种完全正确的译文被判成「中文里夹着英文虚词」，
         // 缓存读不出来、新译文也写不进去 —— SkyHanni 物品栏的文字几乎全都带 §a，
         // 这就是「模型明明翻了，界面却一直英文」的根源。
-        // UUID / 长 ID 同理：d538a9b7-e96d 里被数字包夹的 a 也会被当成冠词。
+        // UUID / 长 ID 同理：d538a9b7-e96d 里被数字包夹的字母也会被当成虚词。
         String body = stripIds(SECTION_CODE.matcher(s).replaceAll(""));
         return CJK.matcher(body).find() && DANGLING_EN.matcher(body).find();
     }
@@ -1024,64 +1331,47 @@ public class TranslationManager {
      * 「译得不好」不是一回事：它会写进缓存，之后每次渲染都命中，屏幕上
      * 永远是一大坨重复中文，连重翻的机会都没有。所以必须在落盘前拦掉。
      *
-     * <p>两个信号都给得很宽松，正常译文不会碰到：
-     * 英译中一般比原文短，超过 3 倍（或 80 字）基本就是复读；
-     * 另外从尾部往前数同一个短单元连续出现 4 次以上也判退化。
+     * <p>判定实现在 {@link TextRules#isDegenerate}，可用 tools/TextRulesSelfTest 离线自测。
+     * 两个信号都必须「原文里没有同样的重复」：①几乎只剩一种字符的刷屏（AAA…/★★★…）；
+     * ②3~24 字短语重复 5 次以上且占全文六成。这样长串星号装饰线不会被误杀，
+     * 而真复读（短语刷屏几十次）仍会被丢弃。
      */
     public static boolean degenerateOutput(String source, String out) {
-        if (source == null || out == null || out.isEmpty()) {
-            return false;
-        }
-        int n = out.length();
-        if (n > Math.max(80, source.length() * 3)) {
-            return true;
-        }
-        if (n < 16) {
-            return false;
-        }
-        for (int unit = 2; unit <= 12 && unit * 4 <= n; unit++) {
-            String tail = out.substring(n - unit);
-            int count = 0;
-            int pos = n - unit;
-            while (pos >= 0 && out.startsWith(tail, pos)) {
-                count++;
-                pos -= unit;
-            }
-            if (count >= 4) {
-                return true;
-            }
-        }
-        return false;
+        return TextRules.isDegenerate(source, out);
     }
 
     private static boolean residualTooHigh(String input, String output) {
-        if (input == null || output == null || input.length() > 200) {
+        if (input == null || output == null) {
             return false;
         }
-        // 颜色码不是英文：先剥掉再数残留词，否则 §a 里的 a 会被算成冠词，
-        // SkyHanni / Skyblocker 带 §a 的正确译文会一直判失败。
+        // 颜色码不是正文：必须在长度判断【之前】剥掉。以前先按 input.length()>200 短路，
+        // 而 Hypixel NPC 对话带大量 §7/§6/§f 码（每个 2 字符）轻易虚增过 200，
+        // 于是最长、最容易半翻的句子反而直接跳过残留检查 → "The … have been reworked!"
+        // 这种半译文被当成成功写进缓存。这里不再因长度短路，一律做残留判定。
         // UUID / 长十六进制 ID 也一样，它们本来就该原样保留。
-        input = stripIds(SECTION_CODE.matcher(input).replaceAll(""));
-        output = stripIds(SECTION_CODE.matcher(output).replaceAll(""));
+        String inRaw = stripIds(SECTION_CODE.matcher(input).replaceAll(""));
+        String outRaw = stripIds(SECTION_CODE.matcher(output).replaceAll(""));
         String strip = "<\\s*/?\\s*[A-Za-z]{1,12}\\s*\\d*\\s*>";
-        if (hasDanglingEnglish(output)) {
+        if (hasDanglingEnglish(outRaw)) {
             return true;   // 中文里夹着 of / the / into，一定是逐行翻译的残留
         }
         // 只数「本该翻掉」的英文实词：玩家 ID、全大写缩写、罗马数字、
         // URL、术语保留词都不算残留（见 residualWords）。
-        String inBody = input.replaceAll(strip, " ");
-        String outBody = output.replaceAll(strip, " ");
+        String inBody = inRaw.replaceAll(strip, " ");
+        String outBody = outRaw.replaceAll(strip, " ");
         int in = residualWords(inBody).size();
         // 专名豁免：译文里剩下的词，如果原文也有、且首字母大写，那是 NPC / 物品 /
         // 地名这类「该保留的专名」，不是漏翻。
         //   Rabbit Bro - [180] Director  → Rabbit Bro - [180] 导演
         //   This requires Chocolate Factory V!  → 这需要 Chocolate Factory V！
-        // 以前这两条都判「没翻完」→ 不写缓存 → 每 60 秒重来一次，永远翻不出来。
-        // 纯英文照抄不给豁免（否则整句英文会被当成「专名都保留」而写进缓存）。
+        // 但豁免不能太宽：英文句子【句首词必然大写】，旧规则把 Happy / You / The / If
+        // 全当专名放过，导致 "Happy digging!" → "Happy 挖掘!" 的半译文写进缓存。
+        // 所以用带词边界的 residualWords(outBody, inBody) 判定，且只在译文确实含中文时豁免。
         int out = CJK.matcher(outBody).find()
                 ? residualWords(outBody, inBody).size()
                 : residualWords(outBody).size();
-        return in >= 2 && out >= 2 && out * 3 > in;
+        // 门槛从 >=2 降到 >=1：out=1 也可能是整句唯一漏掉的关键实词（Happy）。
+        return in >= 1 && out >= 1 && out * 3 > in;
     }
 
     /** 字符串里的拉丁字母个数（用于判断译文是否还残留大片英文） */
@@ -1109,7 +1399,14 @@ public class TranslationManager {
             return true;
         }
         if (config.effectiveTarget() != null && config.effectiveTarget().startsWith("zh")) {
-            return !CJK.matcher(out).find() && LATIN_WORD.matcher(in).find();
+            if (!CJK.matcher(out).find() && LATIN_WORD.matcher(in).find()) {
+                return true;
+            }
+            // "有任何汉字就算翻了"太松：Happy 挖掘! 有"挖掘"两个字，但 Happy 没翻。
+            // 这里独立做一次残留兜底，不再只依赖可能被绕过的 residualTooHigh。
+            int inW = residualWords(in).size();
+            int outW = residualWords(out, in).size();
+            return inW >= 3 && outW >= 1 && outW * 3 > inW;
         }
         return false;
     }
@@ -1211,7 +1508,7 @@ public class TranslationManager {
     private static final Pattern URL_FULL = Pattern.compile(
             "(?i)(https?://\\S+|www\\.[\\w.-]+\\S*|\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?\\S*"
                     + "|\\b(?:[\\w-]+\\.)+(?:net|com|org|io|gg|tv|me|co|dev|cn)\\b\\S*"
-                    + "|[\uE000-\uF8FF]+)");
+                    + "|[\uE000-\uF8FF]+|(?<![\\w:/])/[A-Za-z][A-Za-z0-9_]+)");
 
     private static String protectUrls(String text, List<String> urls) {
         Matcher m = URL_FULL.matcher(text);
@@ -1344,6 +1641,164 @@ public class TranslationManager {
         }
         String out = t.translateFull(text, source, target);
         return out == null || out.isBlank() ? text : out.trim();
+    }
+
+    /**
+     * 通用对话：给 Wiki 问答复用当前模型后端。模型未就绪时抛异常，由调用方给玩家提示。
+     */
+    public String chatRaw(String system, String user, double temperature, int maxTokens) throws Exception {
+        OllamaNativeTranslator t = translator;
+        if (t == null) {
+            throw new IllegalStateException("模型服务未就绪");
+        }
+        return t.chatRaw(system, user, temperature, maxTokens);
+    }
+
+    /**
+     * 通用对话 + 指定本次是否开启模型原生思考。给 Wiki 问答的思考档位用，
+     * 不影响翻译请求的全局思考配置。thinking=null 表示沿用全局配置。
+     */
+    public String chatRaw(String system, String user, double temperature, int maxTokens, Boolean thinking)
+            throws Exception {
+        return chatRaw(system, user, temperature, maxTokens, thinking, null);
+    }
+
+    /**
+     * Wiki 问答专用：额外指定本次请求超时（毫秒）。只覆盖本地 Ollama 请求，
+     * 避免思考模型几十秒的推理被翻译用的 20s 全局超时掐断。
+     */
+    public String chatRaw(String system, String user, double temperature, int maxTokens,
+                          Boolean thinking, Integer timeoutOverrideMs) throws Exception {
+        OllamaNativeTranslator t = translator;
+        if (t == null) {
+            throw new IllegalStateException("模型服务未就绪");
+        }
+        return t.chatRaw(system, user, temperature, maxTokens, thinking, timeoutOverrideMs);
+    }
+
+    /**
+     * Wiki 问答智能降级：用配置的在线 API（DeepSeek/OpenAI/Anthropic/Ollama 协议）问一次大模型。
+     *
+     * <p>与 {@link #chatRaw} 的区别：这个<b>强制走 API</b>，不受"翻译方式=本地/API"影响——
+     * 本地翻译模型答不上来时用它向高级模型求助。客户端按 API 配置懒创建并缓存，
+     * 配置变了（base/model/protocol/协议）会自动重建。密钥从 {@link com.tongyongfanyi.config.ApiKeyStore} 读。
+     *
+     * @return 模型答复；未配置 API 或调用失败时抛异常，由问答引擎兜底
+     */
+    public String chatRawWithApi(String system, String user, double temperature, int maxTokens)
+            throws Exception {
+        OllamaNativeTranslator t = qaApiTranslator;
+        String sig = apiClientSignature(config);
+        if (t == null || !sig.equals(qaApiSignature)) {
+            synchronized (this) {
+                t = qaApiTranslator;
+                if (t == null || !sig.equals(qaApiSignature)) {
+                    t = new OllamaNativeTranslator(
+                            config.apiBaseUrl, config.apiModel, config.timeoutMs,
+                            true, com.tongyongfanyi.config.ApiKeyStore.load(),
+                            config.apiProtocol, config.apiReasoning);
+                    qaApiTranslator = t;
+                    qaApiSignature = sig;
+                }
+            }
+        }
+        return t.chatRaw(system, user, temperature, maxTokens);
+    }
+
+    private volatile String qaApiSignature = "";
+
+    private static String apiClientSignature(ModConfig c) {
+        return String.valueOf(c.apiBaseUrl) + '|' + c.apiModel + '|' + c.apiProtocol
+                + '|' + c.apiReasoning + '|' + c.timeoutMs;
+    }
+
+    /**
+     * 识图：把图片交给当前翻译模型（视觉版自带视觉塔）识别。模型未就绪时抛异常。
+     */
+    public String chatWithImage(String system, String user, String base64Image) throws Exception {
+        OllamaNativeTranslator t = translator;
+        if (t == null) {
+            throw new IllegalStateException("模型服务未就绪");
+        }
+        return t.chatWithImage(system, user, base64Image, null);
+    }
+
+    /** 当前翻译模型是否支持视觉（问 Ollama /api/show） */
+    public boolean supportsVision() {
+        OllamaNativeTranslator t = translator;
+        return t != null && t.supportsVision();
+    }
+
+    /**
+     * 视觉功能当前是否可用：
+     * <ol>
+     *   <li>选中的模型带视觉（tyfy-qwen35v:* 等）→ 可用；</li>
+     *   <li>纯文本 + OCR 选项开 → 可用（识图走读游戏内文字）；</li>
+     *   <li>纯文本 + OCR 关 → 不可用。</li>
+     * </ol>
+     */
+    /** 视觉能力探测结果缓存：避免按键 tick 里反复打 /api/show（8s 超时会卡主线程） */
+    private volatile long visionCheckAt = 0L;
+    private volatile boolean visionCheckResult = false;
+    private volatile String visionCheckKey = "";
+
+    public boolean visionUsable() {
+        boolean ocrOn = config != null && config.ocrEnabled;
+        String pack = config == null ? "" : (config.modelPack == null ? "" : config.modelPack);
+        String model = config == null ? "" : (config.activeModel == null ? "" : config.activeModel);
+        String key = pack + "|" + model + "|" + ocrOn;
+        long now = System.currentTimeMillis();
+        if (key.equals(visionCheckKey) && now - visionCheckAt < 30_000L) {
+            return visionCheckResult || ocrOn;
+        }
+        boolean vision = supportsVision();
+        visionCheckKey = key;
+        visionCheckResult = vision;
+        visionCheckAt = now;
+        return vision || ocrOn;
+    }
+
+    /** 「模型选择」页里的 OCR 选项是否打开（真 OCR：读游戏内文字，不下载模型） */
+    public boolean ocrEnabled() {
+        return config != null && config.ocrEnabled;
+    }
+
+    /** 识图方式：auto / vision / ocr（异常值当 auto） */
+    public String visionMode() {
+        String m = config == null ? null : config.visionMode;
+        return m == null || m.isBlank() ? "auto" : m.trim();
+    }
+
+    /**
+     * 中文 → 原始英文：识图拿到 NPC/任务名的中文后，反查模组翻译前的原文。
+     *
+     * <p>缓存是 {@code 英文原文 → 中文译文}，遍历找 value 命中的 key。
+     * 先查精确相等，再查译文包含该中文（NPC 名常带 [MVP+] 前缀）。
+     * 找不到返回 null，调用方再用词表反查兜底。
+     */
+    public String findOriginal(String zh) {
+        if (zh == null || zh.isBlank()) {
+            return null;
+        }
+        String target = zh.trim();
+        String exact = null;
+        String partial = null;
+        synchronized (diskCache) {
+            for (Map.Entry<String, String> e : diskCache.entrySet()) {
+                String v = e.getValue();
+                if (v == null) {
+                    continue;
+                }
+                if (v.trim().equals(target)) {
+                    exact = e.getKey();
+                    break;
+                }
+                if (partial == null && v.contains(target)) {
+                    partial = e.getKey();
+                }
+            }
+        }
+        return exact != null ? exact : partial;
     }
 
     /** 聊天专用：优先级同样取设置里的「聊天栏」档位 */
@@ -1934,9 +2389,23 @@ public class TranslationManager {
                             // 救不回来就按下面丢弃处理
                         }
                     }
+                    if (!mangled && !segmentMarksIntact(text, result)) {
+                        mangled = true;
+                        LOGGER.debug("译文分段标记被改坏（吞并或译成序号），改为去标记纯文本重翻: {}", text);
+                    }
                     if (mangled) {
-                        LOGGER.debug("译文含未配对的编号标记，丢弃这次结果: {}", text);
-                        result = text;       // 不写缓存、不显示乱码，交给下次重试
+                        // Edge 式回退：颜色标记只是编号，小模型保不住就按纯文本整句再翻一次，
+                        // 译文回来由渲染层按锚点/比例回填颜色（renderChatBlock），不再整句丢弃。
+                        String recovered = retryChatPlain(payload, urls, guard, pre);
+                        if (recovered != null) {
+                            result = recovered;
+                            realTranslation = true;
+                            mangled = false;
+                            LOGGER.debug("分段标记译文被改坏，已用去标记纯文本救回: {}", text);
+                        } else {
+                            LOGGER.debug("译文含未配对的编号标记，丢弃这次结果: {}", text);
+                            result = text;       // 不写缓存、不显示乱码，交给下次重试
+                        }
                     } else if (glossaryExactOn()) {
                         // 兜底补全跟「整句术语固定译名」开关走（见上）；useGlossary 只控制
                         // 句中占位替换，不该把「Bazaar → 集市」这类补全一起关掉。
@@ -1952,6 +2421,16 @@ public class TranslationManager {
                                     && !(inLatin >= 4 && outLatin * 3 > inLatin);
                         }
                     }
+                    // 0.8B 实测：带 [N] 标记送进去时它经常整句原样照抄（标记全在、但根本没译）。
+                    // 这种情况不是 mangled，同样要走「去标记纯文本」回退，不能只等 mangled 触发。
+                    if (!mangled && !realTranslation && segmentMarks(text).size() >= 2) {
+                        String recovered = retryChatPlain(payload, urls, guard, pre);
+                        if (recovered != null) {
+                            result = recovered;
+                            realTranslation = true;
+                            LOGGER.debug("带标记整句未翻出，已用去标记纯文本救回: {}", text);
+                        }
+                    }
                     if (result != null) {
                         // 写缓存前统一做一次本地补全：模型只翻一半时，残留的英文实词用术语表
                         // 补成中文、悬空功能词删掉。判定已经在上面做完了，这里不影响重试逻辑，
@@ -1960,6 +2439,7 @@ public class TranslationManager {
                         // 模型丢掉的箭头/图标在写缓存前就补上，别等下一次读缓存才自愈
                         result = Glossary.restoreMarks(text, result);
                         result = fixRomanI(noUrls, result);
+                        result = fixSegmentedTerms(text, result);
                         // 原文没有省略号时，擦掉模型自己补的「…」（Talk to → 与…交谈）。
                         // 以前只在显示层擦，缓存直出的路径会把这串点点点直接显示出来。
                         result = stripEllipsis(text, result);
@@ -1969,6 +2449,8 @@ public class TranslationManager {
                         // 原文没有书名号时清掉模型补的《…》：残句 "… on The" 会被
                         // 1.8B 当成书名开头翻出一对空书名号，写进缓存就永远命中。
                         result = Glossary.stripBogusQuotes(text, result);
+                        // 「6x 精炼钻石」的 x 是数量，模型爱翻成「6倍」——落盘前纠回「6个」
+                        result = fixQuantityX(text, result);
                     }
                     // 之前这里无条件 succeeded=true，会把 mangled 分支的 false 覆盖掉，
                     // 于是带乱码/占位符的结果照样写进缓存。改成跟 mangled 走。
@@ -2003,6 +2485,21 @@ public class TranslationManager {
                 LOGGER.info("丢弃复读输出：{} 字原文 -> {} 字译文", text.length(), result.length());
                 succeeded = false;
                 result = text;
+            }
+
+            // 数字保留校验：原文有阿拉伯数字（如 "Fine Jade Gemstone x20"），译文却一个
+            // 阿拉伯数字都没有、被模型翻成中文数量词（"四颗翡翠宝石"）时，fillNumbers
+            // 没法回填真实数值，错误会永久固化在缓存里（x4/x20 都显示"四颗"）。
+            // 这种结果判为没翻好：不写缓存、计入失败让下次重试，最多退回原文显示。
+            // [N] 是分段/颜色标记不是数值：模型丢了它们不算「数字丢失」，
+            // 否则 [0]ELUSIVE GOBLIN SLAYER … / [304] 欢迎来到… 这类译文会被整条丢掉。
+            String numSrc = text.replaceAll("\\[\\d+\\]", "");
+            String numOut = result == null ? "" : result.replaceAll("\\[\\d+\\]", "");
+            if (realTranslation && result != null && !result.isBlank()
+                    && countMatches(numSrc, NUM_RUN) > 0
+                    && countMatches(numOut, NUM_RUN) == 0) {
+                LOGGER.info("译文丢失数字，丢弃不缓存：{} -> {}", text, result);
+                realTranslation = false;
             }
 
             String finalResult;
@@ -2438,6 +2935,7 @@ public class TranslationManager {
             // 只压中间空格，保留首尾排版（居中/箭头），和主翻译路径保持一致
             result = collapseInnerSpaces(result);
             result = Glossary.stripBogusQuotes(text, result);
+            result = fixQuantityX(text, result);
             if (acceptableRetranslation(text, oldValue, result)) {
                 store(key, result, chat);
                 attempts.remove(key);
@@ -2513,6 +3011,34 @@ public class TranslationManager {
      * 本来就该保留原文，模型这么译是对的。按残留算会判成「没翻完」，
      * 于是不写缓存、无限重试。
      */
+    /** 这个词在文本里是不是某个句子的首词（句首大写不代表是专名） */
+    private static boolean isSentenceInitial(String text, String word) {
+        if (text == null || word == null) {
+            return false;
+        }
+        int from = 0;
+        while (true) {
+            int i = text.indexOf(word, from);
+            if (i < 0) {
+                return false;
+            }
+            boolean boundary = (i == 0 || !Character.isLetterOrDigit(text.charAt(i - 1)))
+                    && (i + word.length() >= text.length()
+                            || !Character.isLetterOrDigit(text.charAt(i + word.length())));
+            if (boundary) {
+                // 往前找最近的句末标点/换行；中间只有空白就算句首
+                String before = text.substring(0, i);
+                String tail = before.replaceAll("\\s+$", "");
+                if (tail.isEmpty() || tail.endsWith(".") || tail.endsWith("!")
+                        || tail.endsWith("?") || tail.endsWith("。") || tail.endsWith("！")
+                        || tail.endsWith("？") || tail.endsWith("\n")) {
+                    return true;
+                }
+            }
+            from = i + word.length();
+        }
+    }
+
     private static List<String> residualWords(String value, String reference) {
         List<String> words = residualWords(value);
         if (reference == null || reference.isEmpty() || words.isEmpty()) {
@@ -2520,7 +3046,14 @@ public class TranslationManager {
         }
         List<String> out = new ArrayList<>(words.size());
         for (String w : words) {
-            if (Character.isUpperCase(w.charAt(0)) && reference.contains(w)) {
+            // 专名豁免（NPC/物品/地名照抄原文）必须收窄，否则英文句子句首的
+            // Happy / You / The / If 全被当成"该保留的专名"，半译文就绕过检查。
+            // 条件：非句首、首字母大写、且在原文里以【完整单词】出现（词边界匹配，
+            // 不再用 contains——"The" 曾是 "There" 的子串也会被误豁免）。
+            if (w.length() > 2 && Character.isUpperCase(w.charAt(0))
+                    && !isSentenceInitial(value, w)
+                    && Pattern.compile("(?<![A-Za-z])" + Pattern.quote(w) + "(?![A-Za-z])")
+                            .matcher(reference).find()) {
                 continue;
             }
             out.add(w);

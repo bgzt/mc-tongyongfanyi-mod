@@ -24,11 +24,13 @@ import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.events.ContainerEventHandler;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.resources.Identifier;
 import net.minecraft.network.chat.Component;
 
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -45,6 +47,16 @@ public class TongyongfanyiClient implements ClientModInitializer {
     public static final String FORCE_KEY_NAME = "key.tongyongfanyi.force_retranslate";
     /** 一键开关「输入翻译」功能 */
     public static final String INPUT_TOGGLE_KEY_NAME = "key.tongyongfanyi.input_translate";
+    /** 打开 Wiki 问答界面 */
+    public static final String WIKI_QA_KEY_NAME = "key.tongyongfanyi.wiki_qa";
+    /** 识图：截屏识别任务/NPC 并搜 Wiki */
+    public static final String VISION_KEY_NAME = "key.tongyongfanyi.vision";
+    /** 框选截图问答：Windows 式框一块屏幕区域，识别后自动搜 Wiki */
+    public static final String REGION_KEY_NAME = "key.tongyongfanyi.region_capture";
+    /** 物品问答键：读取鼠标悬停气泡的翻译前英文，直接送进 Wiki 查询 */
+    public static final String ITEM_QA_KEY_NAME = "key.tongyongfanyi.item_qa";
+    /** 复制气泡文字键：把鼠标悬停物品 tooltip 的全部文字复制到剪贴板 */
+    public static final String COPY_TOOLTIP_KEY_NAME = "key.tongyongfanyi.copy_tooltip";
 
     private static TongyongfanyiClient instance;
 
@@ -130,6 +142,12 @@ public class TongyongfanyiClient implements ClientModInitializer {
                             config.translateItemTooltips = !config.translateItemTooltips;
                             configManager.save(config);
                             feedback(ctx.getSource(), "物品悬停翻译: " + (config.translateItemTooltips ? "已开启" : "已关闭"));
+                            return 1;
+                        }))
+                        .then(literal("wiki").executes(ctx -> {
+                            Minecraft.getInstance().setScreenAndShow(
+                                    new com.tongyongfanyi.config.WikiQaScreen(
+                                            null, translationManager, config));
                             return 1;
                         }))
                         .then(literal("doctor").executes(ctx -> {
@@ -320,6 +338,31 @@ public class TongyongfanyiClient implements ClientModInitializer {
                 keyboardType(),
                 InputConstants.UNKNOWN.getValue(),   // 默认不绑定，玩家在子页面里自己设
                 category));
+        wikiQaKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                WIKI_QA_KEY_NAME,
+                keyboardType(),
+                InputConstants.KEY_B,   // 默认 B，可在原版按键绑定里改
+                category));
+        visionKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                VISION_KEY_NAME,
+                keyboardType(),
+                InputConstants.KEY_I,   // 默认 I，识图
+                category));
+        itemQaKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                ITEM_QA_KEY_NAME,
+                keyboardType(),
+                InputConstants.UNKNOWN.getValue(),   // 默认不绑定，玩家自己设
+                category));
+        regionKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                REGION_KEY_NAME,
+                keyboardType(),
+                InputConstants.UNKNOWN.getValue(),   // 默认不绑定，玩家在设置里自己设
+                category));
+        copyTooltipKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                COPY_TOOLTIP_KEY_NAME,
+                keyboardType(),
+                InputConstants.UNKNOWN.getValue(),   // 默认不绑定，玩家在设置里自己设
+                category));
         net.fabricmc.fabric.api.client.screen.v1.ScreenEvents.AFTER_INIT.register(
                 (client, screen, width, height) ->
                         net.fabricmc.fabric.api.client.screen.v1.ScreenEvents
@@ -331,6 +374,17 @@ public class TongyongfanyiClient implements ClientModInitializer {
             pollRescanKey(client);
             pollForceKey(client);
             pollInputToggleKey(client);
+            pollWikiQaKey(client);
+            pollVisionKey(client);
+            pollItemQaKey(client);
+            pollRegionKey(client);
+            pollCopyTooltipKey(client);
+            com.tongyongfanyi.wiki.BeaconMarker.tick();   // 本地坐标光柱（纯客户端粒子，不发包）
+            // 每 10 tick 刷一次面前 NPC 坐标（问答附坐标用，纯本地读实体，不发包）
+            if (client.player != null && client.level != null
+                    && client.player.tickCount % 10 == 0) {
+                com.tongyongfanyi.wiki.VisionEngine.refreshNpcCoords();
+            }
             InputTranslate.get().tick(client);
             tickChatRefresh();
             tickErrorNotice(client);
@@ -369,6 +423,26 @@ public class TongyongfanyiClient implements ClientModInitializer {
     private static volatile long lastForceAt;
     private static volatile boolean inputHeld;
     private static volatile long lastInputAt;
+    /** Wiki 问答键：按下弹出问答界面（默认不绑定，玩家在设置里自己设） */
+    private static KeyMapping wikiQaKey;
+    private static volatile boolean wikiQaHeld;
+    private static volatile long lastWikiQaAt;
+    /** 识图键：截屏识别任务/NPC 并搜 Wiki */
+    private static KeyMapping visionKey;
+    private static volatile boolean visionHeld;
+    private static volatile long lastVisionAt;
+    /** 物品问答键：读悬停气泡英文原文送 Wiki 查询 */
+    private static KeyMapping itemQaKey;
+    private static volatile boolean itemQaHeld;
+    private static volatile long lastItemQaAt;
+    /** 框选截图问答键 */
+    private static KeyMapping regionKey;
+    private static volatile boolean regionHeld;
+    private static volatile long lastRegionAt;
+    /** 复制悬停物品气泡文字键 */
+    private static KeyMapping copyTooltipKey;
+    private static volatile boolean copyTooltipHeld;
+    private static volatile long lastCopyTooltipAt;
     private static KeyMapping inputToggleKey;
 
     /**
@@ -490,12 +564,15 @@ public class TongyongfanyiClient implements ClientModInitializer {
      * 这个控件是不是「正在接收字符输入」。
      *
      * <p>{@code capturesInput()} 是 26.3 才加到 {@code GuiEventListener} 的默认方法，
-     * 26.2 没有，直接调会编译不过。反射调用，取不到就当 false ——
-     * 聊天/告示牌/成书这些界面已经被上面的类名判断覆盖了。
+     * 26.2 根本没有，反射取不到。所以先用 {@code instanceof EditBox} 兜底——EditBox
+     * 两个版本都在，绝大多数输入框（设置页、JEI 搜索、Wiki 问答）都是它。
      */
     private static boolean capturesInput(GuiEventListener listener) {
         if (listener == null) {
             return false;
+        }
+        if (listener instanceof EditBox) {
+            return true;   // 26.2 没有 capturesInput()，靠类型兜住
         }
         try {
             if (capturesInputMethod == null) {
@@ -518,7 +595,12 @@ public class TongyongfanyiClient implements ClientModInitializer {
         }
         String name = screen.getClass().getName();
         // 本模组设置页正在「录一个切换键」时也不能抢，否则刚按下的新键会顺手切一次原文
-        if (screen instanceof SettingsScreen settings && settings.isCapturingKey()) {
+        if (screen instanceof com.tongyongfanyi.config.HotkeyAwareScreen hs && hs.isCapturingKey()) {
+            return true;
+        }
+        // Wiki 问答面板的输入框正在打字（含背包界面上的浮层态）：所有快捷键都让开。
+        // 这里不依赖当前 screen 类型——浮层态下 screen 是背包，面板只是 HUD 浮层。
+        if (com.tongyongfanyi.config.WikiQaScreen.isTextInputFocused()) {
             return true;
         }
         // 原版按键绑定界面里按 O 是在「录一个按键」，不抢，否则改不了键
@@ -563,9 +645,9 @@ public class TongyongfanyiClient implements ClientModInitializer {
         LOGGER.info("切换显示: {}", original ? "原文" : "译文");
         refreshChatLayout();
         if (client != null && client.gui != null
-                && client.gui.screen() instanceof SettingsScreen settings) {
+                && client.gui.screen() instanceof com.tongyongfanyi.config.HotkeyAwareScreen hs) {
             // 设置页是草稿模式，按键是即时生效的：清掉未提交的草稿并同步按钮文字
-            settings.syncShowOriginalFromHotkey(original);
+            hs.syncShowOriginalFromHotkey(original);
         }
         Component message = Component.literal(I18n.t("key.feedback",
                 I18n.t(original ? "key.original" : "key.translated")));
@@ -672,6 +754,229 @@ public class TongyongfanyiClient implements ClientModInitializer {
         mod.getConfigManager().save(cfg);
         chatFeedback(client, I18n.t(cfg.inputTranslateEnabled
                 ? "input.hotkey.on" : "input.hotkey.off"));
+    }
+
+    /** Wiki 问答键：按下弹出问答界面；正在输入时让位，不抢键 */
+    private static void pollWikiQaKey(Minecraft client) {
+        KeyMapping key = wikiQaKey;
+        if (key == null) {
+            return;
+        }
+        boolean clicked = false;
+        while (key.consumeClick()) {
+            clicked = true;
+        }
+        boolean down = toggleKeyDown(key);
+        boolean pressed = (down && !wikiQaHeld) || clicked;
+        wikiQaHeld = down;
+        if (!pressed || System.currentTimeMillis() - lastWikiQaAt < 400L) {
+            return;
+        }
+        // 正在面板输入框里打字时，B 也要让开（打进输入框而不是切界面）。
+        // 面板已打开但输入框没聚焦时 isTyping 为 false，B 仍能正常切换控制权。
+        if (isTyping(client)) {
+            return;
+        }
+        lastWikiQaAt = System.currentTimeMillis();
+        TongyongfanyiClient mod = getInstance();
+        if (mod == null || mod.translationManager == null) {
+            return;
+        }
+        // B 键只切"鼠标控制权"，永不销毁面板（彻底关闭交给 × 按钮 / Esc）：
+        //  关闭 → 打开：世界内进全屏交互态；物品栏等界面里进「可交互浮层」（不 setScreen）
+        //  浮层 → 交互：面板成为当前 Screen，光标进面板可打字点按钮（记住底层界面）
+        //  交互 → 浮层：交还鼠标给游戏/底层界面，面板留着；点面板外也走同一路径
+        com.tongyongfanyi.config.WikiQaScreen cur =
+                com.tongyongfanyi.config.WikiQaScreen.active();
+        boolean inWorld = client.gui.screen() == null;
+        if (cur == null) {
+            com.tongyongfanyi.config.WikiQaScreen fresh =
+                    new com.tongyongfanyi.config.WikiQaScreen(
+                            null, mod.translationManager, mod.config);
+            com.tongyongfanyi.config.WikiQaScreen.setActive(fresh);
+            if (inWorld) {
+                // 世界内：全屏交互态，第一次按光标就到输入框（原有体验不变）
+                client.setScreenAndShow(fresh);
+            } else {
+                // 物品栏等界面：JEI 式浮层，底层界面照常操作；输入框先不抢焦点
+                com.tongyongfanyi.config.WikiQaScreen.setFloatingInputFocused(false);
+            }
+        } else if (com.tongyongfanyi.config.WikiQaScreen.isInteractive()) {
+            // 交互 → 浮层：把鼠标还给游戏/底层界面，面板不关
+            com.tongyongfanyi.config.WikiQaScreen.backToFloatingPublic();
+        } else {
+            // 浮层 → 交互：面板接管鼠标（用户要点按钮/打字时按 B）
+            com.tongyongfanyi.config.WikiQaScreen.enterInteractive();
+        }
+    }
+
+    /** 识图键：打开 Wiki 面板并立刻截屏识别 */
+    private static void pollVisionKey(Minecraft client) {
+        KeyMapping key = visionKey;
+        if (key == null) {
+            return;
+        }
+        boolean clicked = false;
+        while (key.consumeClick()) {
+            clicked = true;
+        }
+        boolean down = toggleKeyDown(key);
+        boolean pressed = (down && !visionHeld) || clicked;
+        visionHeld = down;
+        if (!pressed || System.currentTimeMillis() - lastVisionAt < 500L) {
+            return;
+        }
+        if (isTyping(client)) {
+            return;
+        }
+        lastVisionAt = System.currentTimeMillis();
+        TongyongfanyiClient mod = getInstance();
+        if (mod == null || mod.translationManager == null) {
+            return;
+        }
+        // 视觉功能可用性：选中模型带视觉，或纯文本但开了 OCR 选项，才允许识图。
+        // 纯文本 + OCR 关 → 禁用并提示去「模型选择」页开 OCR（不触发任何下载）。
+        if (!mod.translationManager.visionUsable()) {
+            chatFeedback(client, com.tongyongfanyi.config.I18n.t("wikiqa.vision.need_ocr"));
+            return;
+        }
+        com.tongyongfanyi.config.WikiQaScreen screen =
+                com.tongyongfanyi.config.WikiQaScreen.active();
+        if (screen == null) {
+            screen = new com.tongyongfanyi.config.WikiQaScreen(null, mod.translationManager, mod.config);
+            com.tongyongfanyi.config.WikiQaScreen.setActive(screen);
+        }
+        // I 键也走框选：和工具栏「识图」按钮、框选快捷键一致，打开遮罩让玩家框一块区域，
+        // 不再打开面板做全屏自动识图。
+        screen.startRegionCapture();
+    }
+
+    /**
+     * 物品问答键：读鼠标悬停气泡里的<翻译前英文原文>，打开 Wiki 面板直接查询该物品。
+     *
+     * <p>用 {@link com.tongyongfanyi.translate.HoverTextTracker#pickGroup} 拿的是反查回的原文
+     * （不是屏幕上的中文），且鼠标放在物品槽上时会把整个 tooltip 都收进来。
+     * 不在这里解析物品名/去附魔前缀——原样交给模型，让它自己从 Wiki 提炼搜索词。
+     */
+    private static void pollItemQaKey(Minecraft client) {
+        KeyMapping key = itemQaKey;
+        if (key == null) {
+            return;
+        }
+        boolean clicked = false;
+        while (key.consumeClick()) {
+            clicked = true;
+        }
+        boolean down = toggleKeyDown(key);
+        boolean pressed = (down && !itemQaHeld) || clicked;
+        itemQaHeld = down;
+        if (!pressed || System.currentTimeMillis() - lastItemQaAt < 500L) {
+            return;
+        }
+        lastItemQaAt = System.currentTimeMillis();
+        if (isTyping(client)) {
+            return;
+        }
+        TongyongfanyiClient mod = getInstance();
+        if (mod == null || mod.translationManager == null) {
+            return;
+        }
+        double[] pos = mouseGuiPos(client);
+        java.util.List<String> lines = pos == null ? java.util.List.of()
+                : com.tongyongfanyi.translate.HoverTextTracker.pickGroup(pos[0], pos[1]);
+        if (lines == null || lines.isEmpty()) {
+            chatFeedback(client, com.tongyongfanyi.config.I18n.t("wikiqa.item.none"));
+            return;
+        }
+        // 拼接 tooltip 原文（第一行通常是物品名），去掉重复，交给模型自己判断
+        LinkedHashSet<String> uniq = new LinkedHashSet<>(lines);
+        String itemInfo = String.join("\n", uniq);
+        com.tongyongfanyi.config.WikiQaScreen screen =
+                com.tongyongfanyi.config.WikiQaScreen.active();
+        if (screen == null) {
+            screen = new com.tongyongfanyi.config.WikiQaScreen(null, mod.translationManager, mod.config);
+        }
+        com.tongyongfanyi.config.WikiQaScreen.setActive(screen);
+        screen.itemQueryOnOpen(itemInfo);
+        if (client.gui.screen() == null) {
+            client.setScreenAndShow(screen);
+        } else {
+            // 物品栏等界面：浮层就地查询，不顶掉底层界面
+            com.tongyongfanyi.config.WikiQaScreen.setFloatingInputFocused(false);
+            screen.ensureFloatingForAction();
+        }
+    }
+
+    /** 框选截图键：打开遮罩让玩家框一块屏幕区域，识别后自动搜 Wiki */
+    private static void pollRegionKey(Minecraft client) {
+        KeyMapping key = regionKey;
+        if (key == null) {
+            return;
+        }
+        boolean clicked = false;
+        while (key.consumeClick()) {
+            clicked = true;
+        }
+        boolean down = toggleKeyDown(key);
+        boolean pressed = (down && !regionHeld) || clicked;
+        regionHeld = down;
+        if (!pressed || System.currentTimeMillis() - lastRegionAt < 500L) {
+            return;
+        }
+        if (isTyping(client)) {
+            return;
+        }
+        lastRegionAt = System.currentTimeMillis();
+        TongyongfanyiClient mod = getInstance();
+        if (mod == null || mod.translationManager == null) {
+            return;
+        }
+        com.tongyongfanyi.config.WikiQaScreen screen =
+                com.tongyongfanyi.config.WikiQaScreen.active();
+        if (screen == null) {
+            screen = new com.tongyongfanyi.config.WikiQaScreen(null, mod.translationManager, mod.config);
+            com.tongyongfanyi.config.WikiQaScreen.setActive(screen);
+        }
+        screen.startRegionCapture();
+    }
+
+    /**
+     * 复制气泡文字键：把鼠标悬停物品 tooltip 的全部文字复制到剪贴板。
+     * 复用 HoverTextTracker 记录的屏幕文字（和物品问答同一套数据），按显示顺序拼好。
+     */
+    private static void pollCopyTooltipKey(Minecraft client) {
+        KeyMapping key = copyTooltipKey;
+        if (key == null) {
+            return;
+        }
+        boolean clicked = false;
+        while (key.consumeClick()) {
+            clicked = true;
+        }
+        boolean down = toggleKeyDown(key);
+        boolean pressed = (down && !copyTooltipHeld) || clicked;
+        copyTooltipHeld = down;
+        if (!pressed || System.currentTimeMillis() - lastCopyTooltipAt < 500L) {
+            return;
+        }
+        if (isTyping(client)) {
+            return;
+        }
+        lastCopyTooltipAt = System.currentTimeMillis();
+        double[] pos = mouseGuiPos(client);
+        java.util.List<String> lines = pos == null ? java.util.List.of()
+                : com.tongyongfanyi.translate.HoverTextTracker.pickGroup(pos[0], pos[1]);
+        if (lines == null || lines.isEmpty()) {
+            chatFeedback(client, com.tongyongfanyi.config.I18n.t("copy.tooltip.none"));
+            return;
+        }
+        String text = String.join("\n", lines);
+        try {
+            client.keyboardHandler.setClipboard(text);
+            chatFeedback(client, com.tongyongfanyi.config.I18n.t("copy.tooltip.done", lines.size()));
+        } catch (Exception e) {
+            chatFeedback(client, com.tongyongfanyi.config.I18n.t("copy.tooltip.fail"));
+        }
     }
 
     /** 给聊天栏发一条提示；客户端 tick 与后台线程都会调用，统一切回主线程 */

@@ -32,10 +32,17 @@ import java.util.zip.ZipFile;
  *
  * <p>扫描位置（按顺序）：
  * <ol>
- *   <li>{@code mods/tongyongfanyi-model-*.zip}</li>
+ *   <li>{@code mods/*.zip}</li>
  *   <li>{@code config/tongyongfanyi/model-packs/*.zip}</li>
  * </ol>
- * 选择顺序：{@link ModConfig#modelPack} 指定的 id → 按显示名排序的第一个。
+ * <b>文件名可以随便起</b>：不再要求 {@code tongyongfanyi-model-} 前缀，任何 zip 都会被打开看一眼，
+ * 只有内部含 {@code tongyongfanyi/model.properties} 的才算模型包（见 {@link #read}）。
+ * 运行时包只含 runtime.properties、资源包/其它 mod 的 zip 都没有 model.properties，会被自动跳过。
+ * 身份信息（id / 显示名 / Ollama 模型名）全在包内，改文件名不影响识别与已保存的选择。
+ *
+ * <p>选择顺序：{@link ModConfig#modelPack} 指定的 id（用户选过）→ 否则默认取
+ * {@code mods/} 里<b>文件最小</b>的模型包。理由：多个包并存时小的启动快、占显存少，
+ * 作为未选择时的默认值最稳妥；用户一旦在设置页选过，就固定用用户的选择。
  */
 public final class ModelPacks {
     private static final Logger LOGGER = LoggerFactory.getLogger("tongyongfanyi");
@@ -45,8 +52,12 @@ public final class ModelPacks {
     private static final String MODELS_ZIP = "tongyongfanyi/models.zip";
     /** 旧模型包：整包 payload（运行时 + 模型） */
     private static final String PAYLOAD = "tongyongfanyi/payload.zip";
-    /** 文件名前缀，避免误扫玩家放在 mods 里的其它 zip。 */
-    public static final String FILE_PREFIX = "tongyongfanyi-model";
+    /**
+     * 扫描用的文件名通配：任意 zip 都打开检查内部是否有 model.properties。
+     * 不再靠前缀区分，玩家可自由给模型包改名；非模型包（运行时包/资源包/其它 zip）
+     * 因缺少 model.properties 会被 {@link #read} 跳过。
+     */
+    private static final String FILE_GLOB = "*.zip";
 
     /** 一个可用的模型包。{@code id} 来自 model-pack.json / model.properties / 文件名。 */
     public record Pack(String id, String name, String label, Path zip, Properties props) {
@@ -75,7 +86,7 @@ public final class ModelPacks {
     private ModelPacks() {
     }
 
-    /** 扫描所有模型包，按显示名排序。结果缓存 5 秒，避免设置页每帧重扫磁盘。 */
+    /** 扫描所有模型包，按文件大小升序（小的在前）。结果缓存 5 秒，避免设置页每帧重扫磁盘。 */
     public static List<Pack> all() {
         long now = System.currentTimeMillis();
         List<Pack> hit = cache;
@@ -87,7 +98,7 @@ public final class ModelPacks {
             if (!Files.isDirectory(dir)) {
                 continue;
             }
-            try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, FILE_PREFIX + "*.zip")) {
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, FILE_GLOB)) {
                 for (Path p : stream) {
                     if (!Files.isRegularFile(p)) {
                         continue;
@@ -101,7 +112,17 @@ public final class ModelPacks {
                 LOGGER.warn("扫描模型包目录 {} 失败: {}", dir, e.toString());
             }
         }
-        found.sort(Comparator.comparing(Pack::label, String.CASE_INSENSITIVE_ORDER));
+        // 按文件实际大小升序：未选择时默认用最小的包（启动快、省显存）。
+        // 读不到大小（异常）时当无穷大排最后。同大小再按 label，保证顺序稳定。
+        found.sort(Comparator
+                .comparingLong((Pack p) -> {
+                    try {
+                        return Files.size(p.zip());
+                    } catch (Exception e) {
+                        return Long.MAX_VALUE;
+                    }
+                })
+                .thenComparing(Pack::label, String.CASE_INSENSITIVE_ORDER));
         cache = List.copyOf(found);
         scannedAt = now;
         return cache;
@@ -124,31 +145,76 @@ public final class ModelPacks {
         return list.isEmpty() ? null : list.get(0);
     }
 
+    /** 兼容旧字段：现在所有视觉包都能当翻译主模型，这个方法不再用于排除任何包。 */
+    public static boolean isVisionPack(Pack p) {
+        return looksVision(p == null || p.props() == null ? "" : p.props().getProperty("name", ""));
+    }
+
     /**
-     * 按配置选中模型包。每次启动本地服务前调用一次：
+     * 仅凭模型名判断是否带视觉能力（设置页列表用，无需启动模型服务）。
+     *
+     * <p>识别我们自己打的视觉版（tyfy-qwen35v:*）以及官方带视觉塔的家族
+     * （Qwen3.5 / Qwen-VL / LLaVA 等）。启发式判断；运行期以
+     * {@code OllamaNativeTranslator.supportsVision()} 的 /api/show 探测为准。
+     */
+    public static boolean looksVision(String modelName) {
+        if (modelName == null || modelName.isBlank()) {
+            return false;
+        }
+        String n = modelName.trim().toLowerCase(java.util.Locale.ROOT);
+        if (n.contains("text-only")) {
+            return false;
+        }
+        // 我们自己的视觉版：tyfy-qwen35v:0.8b / :2b
+        if (n.startsWith("tyfy-qwen35v:")) {
+            return true;
+        }
+        return n.contains("qwen3.5") || n.contains("qwen3-vl") || n.contains("qwen2-vl")
+                || n.contains("qwen-vl") || n.contains("vl:") || n.contains("llava")
+                || n.contains("bakllava") || n.contains("moondream");
+    }
+
+    /**
+     * 按配置选中翻译模型包。每次启动本地服务前调用一次：
      * 配置里指定的 id 不存在（比如玩家删了那个包）时回落列表第一个，不让翻译直接不可用。
+     *
+     * <p>视觉版（tyfy-qwen35v:*）也是正常翻译模型，和纯文本版一视同仁参与选择；
+     * 选它就同时获得识图能力。
      */
     public static void init(ModConfig config) {
-        List<Pack> list = all();
+        List<Pack> pool = all();
         String want = config == null || config.modelPack == null ? "" : config.modelPack.trim();
+        boolean userPicked = !want.isEmpty();
         Pack pick = null;
-        if (!want.isEmpty()) {
-            for (Pack p : list) {
+        if (userPicked) {
+            for (Pack p : pool) {
                 if (p.id().equals(want)) {
                     pick = p;
                     break;
                 }
             }
-            if (pick == null && !list.isEmpty()) {
-                LOGGER.warn("配置的模型包 {} 不在磁盘上，改用 {}", want, list.get(0).id());
+            if (pick == null && !pool.isEmpty()) {
+                LOGGER.warn("配置的模型包 {} 不在磁盘上，改用最小的 {}", want, pool.get(0).id());
             }
         }
-        if (pick == null && !list.isEmpty()) {
-            pick = list.get(0);
+        if (pick == null && !pool.isEmpty()) {
+            // 从没选过（或选的包失效）：用排序第一个 = 文件最小的包
+            pick = pool.get(0);
         }
         active = pick;
         if (pick != null) {
-            LOGGER.info("使用模型包: {} [{}] -> {}", pick.label(), pick.id(), pick.zip().getFileName());
+            LOGGER.info("使用翻译模型包{}: {} [{}] -> {} ({} MB)",
+                    userPicked && pick.id().equals(want) ? "（用户选择）" : "（默认最小）",
+                    pick.label(), pick.id(), pick.zip().getFileName(),
+                    Math.round(sizeMb(pick)));
+        }
+    }
+
+    private static double sizeMb(Pack p) {
+        try {
+            return Files.size(p.zip()) / 1024.0 / 1024.0;
+        } catch (Exception e) {
+            return -1;
         }
     }
 

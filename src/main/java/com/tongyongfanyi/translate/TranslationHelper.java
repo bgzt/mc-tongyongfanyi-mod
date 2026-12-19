@@ -33,6 +33,11 @@ public final class TranslationHelper {
     /** 网址/IP 不翻译，避免界面上的链接被翻译破坏 */
     private static final Pattern URL = Pattern.compile(
             "(?i)(https?://|www\\.|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[\\w-]+\\.)+(?:net|com|org|io|gg|tv|me|co|dev|cn)\\b)");
+    /** 句首提示标签："Note: You have been muted" 里的 Note 不是说话人，是正文的一部分 */
+    private static final java.util.Set<String> NOTICE_LABELS = java.util.Set.of(
+            "note", "warning", "warn", "info", "tip", "profile", "price", "latest",
+            "error", "success", "alert", "reminder", "hint", "summary", "reason",
+            "status", "message", "description", "objective", "reward", "requirement");
 
     private TranslationHelper() {
     }
@@ -1426,6 +1431,12 @@ public final class TranslationHelper {
         if (!head.startsWith("[") && head.indexOf(' ') >= 0) {
             return null;
         }
+        // 句首提示标签不是说话人："Note: You have been muted for 30 days" 过去把
+        // "Note: " 当说话人原样保留，只翻后半句，玩家看到半译文。这些词是消息正文的一部分。
+        String headLow = head.toLowerCase(java.util.Locale.ROOT);
+        if (NOTICE_LABELS.contains(headLow)) {
+            return null;
+        }
         return new String[]{prefix, body};
     }
 
@@ -2114,7 +2125,11 @@ public final class TranslationHelper {
             sb.append(seg.raw());
         }
         String text = sb.toString().trim();
-        if (text.length() < 8 || text.length() > 600 || latinWordCount(text) < 2) {
+        // 同上：含中文的混合短句只要有 1 个外文词就提交，不让 Happy 挖掘! 这类彻底漏翻
+        boolean mixedCjk = CJK.matcher(text).find();
+        if (text.length() < 6 || text.length() > 600
+                || (!mixedCjk && latinWordCount(text) < 2)
+                || (mixedCjk && latinWordCount(text) < 1)) {
             return null;
         }
         String translated = null;
@@ -2159,7 +2174,13 @@ public final class TranslationHelper {
         // 放宽上限：以前 320 字 / 至少 3 个英文词的长段落会被挡回「逐组翻译」，
         // 每组又凑不够词数，最后整段只剩术语表换掉的几个中文词。请求层本来就会
         // 按 CHUNK_CHARS 切块送模型，这里不必再卡长度。
-        if (text.length() < 12 || text.length() > 600 || latinWordCount(text) < 2) {
+        // 「1 个英文词 + 中文」的混合短句（Happy 挖掘! / You sold … 硬币!）过去因
+        // latinWordCount<2 被挡回逐组，逐组又 <4 跳过，结果整句永远停在原文。
+        // 只要含中文，1 个外文词就值得翻译；纯外文仍要求 >=2 词，避免单词碎片刷屏。
+        boolean mixedCjk = CJK.matcher(text).find();
+        if (text.length() < 8 || text.length() > 600
+                || (!mixedCjk && latinWordCount(text) < 2)
+                || (mixedCjk && latinWordCount(text) < 1)) {
             return null;
         }
         if (!chatWorthTranslating(manager, text)) {
@@ -2369,7 +2390,7 @@ public final class TranslationHelper {
         return out;
     }
 
-    /** 这段原文在译文里能精确对上的中文/数字；对不上返回 null */
+    /** 这段原文在译文里能精确对上的中文/数字/保留英文；对不上返回 null */
     private static String blockNeedle(TranslationManager manager, Seg seg, String translated) {
         String raw = seg.raw().trim();
         if (raw.isEmpty()) {
@@ -2377,6 +2398,12 @@ public final class TranslationHelper {
         }
         if (raw.matches("\\d[\\d,.]*")) {
             return translated.contains(raw) ? raw : null;
+        }
+        // 原文段是完整英文词（玩家名、缩写、没被翻译的专名）：若译文原样保留，
+        // 它在译文里的位置就是天然锚点，能把这截颜色钉回原来那一段。
+        if (raw.length() >= 3 && raw.matches("[A-Za-z][A-Za-z0-9_'\\-.]*")
+                && translated.contains(raw)) {
+            return raw;
         }
         if (!glossaryExactOn(manager)) {
             return null;
@@ -2612,11 +2639,12 @@ public final class TranslationHelper {
             return "空行";
         }
         String t = SECTION.matcher(text).replaceAll("").trim();
-        if (CJK.matcher(t).find()) {
-            return "已含中文";
-        }
         if (!hasForeignScript(t)) {
             return "没有可译的外语（既没有英文单词，也没有假名/谚文等）";
+        }
+        if (manager.config().skipIfContainsChinese && CJK.matcher(t).find()
+                && !TextRules.worthTranslating(t, manager.config().minLength, true)) {
+            return "中文为主、只有零星英文，不值得翻译";
         }
         if (manager.config().smartTranslate) {
             if (isPlayerName(t)) {
@@ -2718,11 +2746,18 @@ public final class TranslationHelper {
             // 正是计分板大面积漏翻的原因。开关打开时连玩家 ID 也翻（标签即「含人名」）。
             return false;
         }
-        // 日语/韩语里也大量用汉字（日本語、学校…），有汉字不等于就是中文
-        if (manager.config().skipIfContainsChinese && CJK.matcher(body).find()
-                && !OTHER_SCRIPT.matcher(body).find()) {
-            // 「12 年 Hypixel 老兵」这种本来就基本是中文的句子，送模型只会被原样吐回，
-            // 连续 5 次失败后进 30 分钟冷却，还白占队列。
+        // 含中文不再等于「放弃整行」。以前一个汉字就跳过，导致
+        // 「anyone have 2 perfectly cut 钻石?」「Press [X] to 打开箱子」
+        // 这类英文为主、夹一个中文词的句子永远停在原文（上一轮排查的误判根源）。
+        // 改成数外文实词：≥2 个英文词就翻，只有零星拉丁字母（ID/缩写）才跳过。
+        if (!TextRules.worthTranslating(body, manager.config().minLength,
+                manager.config().skipIfContainsChinese)) {
+            return false;
+        }
+        // 已经是中文的句子，剩下的英文若全是品牌/缩写/命令名（Hypixel、Minecraft、
+        // Skyblocker、/show）：送英译中模型只会原样返回或翻坏，重试 5 次后进 30 分钟冷却
+        // （日志里的「来自 Hypixel」「Skyblocker 有新的更新！」「使用 /show 命令…」）。
+        if (CJK.matcher(body).find() && !TranslationManager.hasTranslatableLatin(body)) {
             return false;
         }
         return !body.startsWith("/");
