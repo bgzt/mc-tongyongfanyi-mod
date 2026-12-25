@@ -82,8 +82,40 @@ public final class ModelPacks {
     private static volatile List<Pack> cache;
     private static volatile long scannedAt;
     private static volatile Pack active;
+    /** 玩家在「模型选择」页设置的自定义目录（里面可以放模型包 zip，或 Ollama 模型目录）；null=未设置 */
+    private static volatile Path customDir;
 
     private ModelPacks() {
+    }
+
+    /**
+     * 设置自定义模型目录（设置页选完文件夹 / 启动时读配置都要调用）。
+     * 目录不存在/非法/为空按未设置处理；目录变化会立即使扫描缓存失效。
+     */
+    public static void setCustomDir(String path) {
+        Path p = null;
+        if (path != null && !path.isBlank()) {
+            try {
+                Path q = Path.of(path.trim()).toAbsolutePath().normalize();
+                if (Files.isDirectory(q)) {
+                    p = q;
+                }
+            } catch (RuntimeException ignored) {
+                // 非法路径当未设置
+            }
+        }
+        if (!java.util.Objects.equals(p, customDir)) {
+            customDir = p;
+        }
+        // 每次都让扫描缓存失效：玩家可能刚往自定义目录里放了新模型包，回到设置页要立刻看到。
+        // 本方法只在打开设置页/重建列表/服务启动时调用，不是每帧，重扫磁盘开销可忽略。
+        cache = null;
+        scannedAt = 0L;
+    }
+
+    /** 当前生效的自定义模型目录（不存在/未设置返回 null） */
+    public static Path customDir() {
+        return customDir;
     }
 
     /** 扫描所有模型包，按文件大小升序（小的在前）。结果缓存 5 秒，避免设置页每帧重扫磁盘。 */
@@ -94,6 +126,9 @@ public final class ModelPacks {
             return hit;
         }
         List<Pack> found = new ArrayList<>();
+        // 同一个 id 只保留先扫到的那份（mods → 配置目录 → 自定义目录）：
+        // 自定义目录里放了个和 mods 里同 id 的包时，不重复列出、选择也不产生歧义。
+        java.util.Set<String> seenIds = new java.util.HashSet<>();
         for (Path dir : candidateDirs()) {
             if (!Files.isDirectory(dir)) {
                 continue;
@@ -104,7 +139,7 @@ public final class ModelPacks {
                         continue;
                     }
                     Pack pack = read(p);
-                    if (pack != null) {
+                    if (pack != null && seenIds.add(pack.id())) {
                         found.add(pack);
                     }
                 }
@@ -130,9 +165,14 @@ public final class ModelPacks {
 
     private static List<Path> candidateDirs() {
         Path game = FabricLoader.getInstance().getGameDir();
-        return List.of(
-                game.resolve("mods"),
-                game.resolve("config").resolve("tongyongfanyi").resolve("model-packs"));
+        List<Path> dirs = new ArrayList<>();
+        dirs.add(game.resolve("mods"));
+        dirs.add(game.resolve("config").resolve("tongyongfanyi").resolve("model-packs"));
+        Path c = customDir;
+        if (c != null) {
+            dirs.add(c);
+        }
+        return dirs;
     }
 
     /** 当前生效的模型包；没有模型包时返回 null（此时只能用代码包自带的 payload）。 */
@@ -182,6 +222,7 @@ public final class ModelPacks {
      * 选它就同时获得识图能力。
      */
     public static void init(ModConfig config) {
+        setCustomDir(config == null ? "" : config.customModelPath);
         List<Pack> pool = all();
         String want = config == null || config.modelPack == null ? "" : config.modelPack.trim();
         boolean userPicked = !want.isEmpty();

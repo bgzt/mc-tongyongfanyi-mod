@@ -374,10 +374,16 @@ public final class HoverTextTracker {
         }
         float rowY = candidates.stream().min(Comparator.comparingDouble(
                 e -> Math.abs((e.y0() + e.y1()) / 2f - mouseY))).get().y0();
-        float lineH = Math.max(6f, candidates.get(0).y1() - candidates.get(0).y0());
-        // 只在候选区域内取同一行，别把屏幕另一头同一 y 的文字也拉进来
+        float lineHRaw = Float.POSITIVE_INFINITY;
+        for (Entry e : candidates) {
+            lineHRaw = Math.min(lineHRaw, Math.max(4f, e.y1() - e.y0()));
+        }
+        final float lineH = Float.isFinite(lineHRaw) ? lineHRaw : 9f;
+        // 只在候选区域内取同一行，别把屏幕另一头同一 y 的文字也拉进来；
+        // 阈值用半行高，避免把上下相邻行当成同一行（那样会挑到别的行的文字重译）。
+        final float rowHitY = rowY;
         List<Entry> sameRow = candidates.stream()
-                .filter(e -> Math.abs(e.y0() - rowY) < lineH * 1.3f).toList();
+                .filter(e -> Math.abs(e.y0() - rowHitY) <= lineH * 0.5f).toList();
 
         // 关键：26.3 的 GuiGraphicsTextMixin 是在 text(Font, Component/String, ...) 这一层
         // 把整段文本翻译好，之后才转成 FormattedCharSequence 绘制。也就是说**每一次
@@ -442,12 +448,23 @@ public final class HoverTextTracker {
         }
         List<Entry> sorted = new ArrayList<>(candidates);
         sorted.sort(Comparator.comparingDouble(Entry::y0));
-        float lineH = Math.max(6f, sorted.get(0).y1() - sorted.get(0).y0());
+        // 行高取候选里最小的一条：首行特别高（带图标/标题）时，拿它当行距阈值会把相邻两行
+        // 当成同一行合并、只留较长的那条（物品名就这样被下面的描述行吞掉）。
+        float lineH = Float.POSITIVE_INFINITY;
+        for (Entry e : sorted) {
+            lineH = Math.min(lineH, Math.max(4f, e.y1() - e.y0()));
+        }
+        if (!Float.isFinite(lineH)) {
+            lineH = 9f;
+        }
         List<String> out = new ArrayList<>();
         List<Entry> row = new ArrayList<>();
         float rowY = Float.NEGATIVE_INFINITY;
         for (Entry e : sorted) {
-            if (row.isEmpty() || Math.abs(e.y0() - rowY) < lineH * 1.3f) {
+            // 同一行的多段文字 y 起点相同（最多差 1px）；相邻两行至少差一个行高（≥9px），
+            // 阈值只能用半行高。原来用 1.3 倍行高会把上下两行并成一行、只留较长的那条，
+            // tooltip 第一行物品名被描述行吞掉，物品问答只剩描述里的地名可用来搜。
+            if (row.isEmpty() || Math.abs(e.y0() - rowY) <= lineH * 0.5f) {
                 if (row.isEmpty()) {
                     rowY = e.y0();
                 }
@@ -467,6 +484,108 @@ public final class HoverTextTracker {
         }
         return out;
     }
+
+    /**
+     * 「物品问答」快捷键用：取鼠标旁一整块悬停提示（tooltip）的原文，从第一行物品名开始按顺序返回。
+     *
+     * <p>为什么不能直接用 {@link #pickGroup}：
+     * <ul>
+     *   <li>鼠标压在 tooltip 某一行文字上时 pickGroup 只返回那一行，物品问答要的是整块；</li>
+     *   <li>tooltip 画在鼠标<b>上方</b>时（物品在屏幕下半区），pickGroup 的候选窗口只向鼠标上方
+     *       延伸 30px，第一行物品名和上半段直接落到窗口外——小模型只能看见说明里的地名/机器名，
+     *       于是搜出来的是另一个条目（例如搜 Suspicious Scrap 却去搜 Glacite Tunnels）；</li>
+     *   <li>这里按「连续行块」取离鼠标最近的一块，不把旁边界面的其他文字混进来。</li>
+     * </ul>
+     */
+    public static List<String> pickItemTooltip(double mouseX, double mouseY) {
+        List<Entry> live;
+        long now = System.currentTimeMillis();
+        synchronized (DRAWN) {
+            live = DRAWN.values().stream().filter(e -> now - e.ts() <= TTL_MS).toList();
+        }
+        if (live.isEmpty()) {
+            return List.of();
+        }
+        // tooltip 可能画在鼠标的右下、左下、右上、左上任意一侧：四个方向都给足余量
+        List<Entry> candidates = live.stream().filter(e ->
+                e.x1() >= mouseX - 380 && e.x0() <= mouseX + 380
+                        && e.y1() >= mouseY - 320 && e.y0() <= mouseY + 200).toList();
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        float lineH = Float.POSITIVE_INFINITY;
+        for (Entry e : candidates) {
+            lineH = Math.min(lineH, Math.max(4f, e.y1() - e.y0()));
+        }
+        if (!Float.isFinite(lineH)) {
+            lineH = 9f;
+        }
+        List<Entry> sorted = new ArrayList<>(candidates);
+        sorted.sort(Comparator.comparingDouble(Entry::y0));
+
+        // 1) 同一行归组：同行多段 y 起点相同（最多差 1px），相邻两行至少差一个行高
+        List<List<Entry>> rows = new ArrayList<>();
+        List<Entry> row = new ArrayList<>();
+        float rowY = Float.NEGATIVE_INFINITY;
+        for (Entry e : sorted) {
+            if (row.isEmpty() || Math.abs(e.y0() - rowY) <= lineH * 0.5f) {
+                if (row.isEmpty()) {
+                    rowY = e.y0();
+                }
+                row.add(e);
+            } else {
+                rows.add(row);
+                row = new ArrayList<>();
+                row.add(e);
+                rowY = e.y0();
+            }
+        }
+        if (!row.isEmpty()) {
+            rows.add(row);
+        }
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+
+        // 2) 连续行分块：tooltip 内部行距约一行高，与界面其他文字间隔更大
+        int n = rows.size();
+        float[] top = new float[n], bot = new float[n];
+        for (int i = 0; i < n; i++) {
+            float t = Float.POSITIVE_INFINITY, b = Float.NEGATIVE_INFINITY;
+            for (Entry e : rows.get(i)) {
+                t = Math.min(t, e.y0());
+                b = Math.max(b, e.y1());
+            }
+            top[i] = t;
+            bot[i] = b;
+        }
+        // 3) 找垂直方向离鼠标最近的行，再向上下扩成连续块（整块 tooltip，含最上面的物品名）
+        int nearest = 0;
+        float best = Float.MAX_VALUE;
+        for (int i = 0; i < n; i++) {
+            float cy = (top[i] + bot[i]) / 2f;
+            float d = Math.abs(cy - (float) mouseY);
+            if (d < best) {
+                best = d;
+                nearest = i;
+            }
+        }
+        int from = nearest, to = nearest;
+        while (from > 0 && top[from] - bot[from - 1] <= lineH * 1.6f) {
+            from--;
+        }
+        while (to < n - 1 && top[to + 1] - bot[to] <= lineH * 1.6f) {
+            to++;
+        }
+        List<String> out = new ArrayList<>();
+        for (int i = from; i <= to && out.size() < ITEM_MAX_LINES; i++) {
+            addRowOriginal(rows.get(i), out);
+        }
+        return out;
+    }
+
+    /** 物品问答收整块 tooltip 的行数上限（足够覆盖物品名 + 说明；addRowOriginal 内部另受 FORCE_MAX_LINES 限制） */
+    private static final int ITEM_MAX_LINES = 16;
 
     /**
      * 「重译残留英文」键（V）用：把鼠标这块区域内<b>屏幕上还夹着英文</b>的行全部收回来。
@@ -510,12 +629,23 @@ public final class HoverTextTracker {
         }
         List<Entry> sorted = new ArrayList<>(candidates);
         sorted.sort(Comparator.comparingDouble(Entry::y0));
-        float lineH = Math.max(6f, sorted.get(0).y1() - sorted.get(0).y0());
+        // 行高取候选里最小的一条：首行特别高（带图标/标题）时，拿它当行距阈值会把相邻两行
+        // 当成同一行合并、只留较长的那条（物品名就这样被下面的描述行吞掉）。
+        float lineH = Float.POSITIVE_INFINITY;
+        for (Entry e : sorted) {
+            lineH = Math.min(lineH, Math.max(4f, e.y1() - e.y0()));
+        }
+        if (!Float.isFinite(lineH)) {
+            lineH = 9f;
+        }
         List<String> out = new ArrayList<>();
         List<Entry> row = new ArrayList<>();
         float rowY = Float.NEGATIVE_INFINITY;
         for (Entry e : sorted) {
-            if (row.isEmpty() || Math.abs(e.y0() - rowY) < lineH * 1.3f) {
+            // 同一行的多段文字 y 起点相同（最多差 1px）；相邻两行至少差一个行高（≥9px），
+            // 阈值只能用半行高。原来用 1.3 倍行高会把上下两行并成一行、只留较长的那条，
+            // tooltip 第一行物品名被描述行吞掉，物品问答只剩描述里的地名可用来搜。
+            if (row.isEmpty() || Math.abs(e.y0() - rowY) <= lineH * 0.5f) {
                 if (row.isEmpty()) {
                     rowY = e.y0();
                 }

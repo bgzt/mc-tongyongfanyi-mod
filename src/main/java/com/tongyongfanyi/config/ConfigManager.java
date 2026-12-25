@@ -72,6 +72,10 @@ public class ConfigManager {
         if (config.cacheSize < 128) {
             config.cacheSize = 2048;
         }
+        // 自定义模型目录：老配置没有这个字段（gson 给 null）→ 空字符串
+        if (config.customModelPath == null) {
+            config.customModelPath = "";
+        }
         // OCR 扫描半径只能是 16/24/32/48，手工改坏就回到建议值 24
         if (config.ocrRadius != 16 && config.ocrRadius != 24
                 && config.ocrRadius != 32 && config.ocrRadius != 48) {

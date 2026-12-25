@@ -1,0 +1,31 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.tongyongfanyi.mixin",
+  "client": [
+    "ItemStackMixin",
+    "BossEventMixin",
+    "EntityRendererMixin",
+    "GuiGraphicsTextMixin",
+    "HudMixin",
+    "ObjectiveMixin",
+    "PlayerTeamMixin",
+    "SignTextMixin",
+    "BookViewScreenMixin",
+    "PauseScreenMixin",
+    "ChatComponentAccessor",
+    "EditBoxConfirmMixin",
+    "InputBubbleClickMixin",
+    "WikiOverlayMixin",
+    "WikiOverlayScreenKeyMixin",
+    "WikiOverlayDrawMixin",
+    "FullFrameCaptureMixin",
+    "WorldCaptureMixin",
+    "Matrix4fAccessor",
+    "GuiComponentTextMixin",
+    "ScreenTooltipMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

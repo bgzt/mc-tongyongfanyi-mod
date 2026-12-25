@@ -109,6 +109,14 @@ public final class WikiQaEngine {
             return new Result("请输入问题", List.of(), false);
         }
         String q = question.trim();
+        LOGGER.info("Wiki 提问：{}", q.replace('\n', ' ').substring(0, Math.min(300, q.replace('\n', ' ').length())));
+        // 物品问答（快捷键）的问题首行带「物品名：X」。0.8B 经常把物品名丢掉、只拿描述里的
+        // 地名/机器名当搜索词（Suspicious Scrap → 搜成 Glacite Tunnels）；这里先把物品名取出来，
+        // 后面强制放入首搜索词，并把抓到的资料聚焦到这个物品的条目。
+        String itemName = WikiPrompts.extractItemName(q);
+        if (itemName != null) {
+            LOGGER.info("Wiki 物品问答：物品名「{}」，问题：{}", itemName, q.replace('\n', ' '));
+        }
         // 不同思考档位的答案不同，缓存分开，避免切档后命中上一档的答案；
         // 回答引擎（本地/API）也分开，避免切引擎后命中另一条路的旧答案。
         String level = thinkLevel();
@@ -243,6 +251,22 @@ public final class WikiQaEngine {
             } else {
                 queries = toEnglishTerms(queries, q);
             }
+            // 物品问答：物品名必须排第一搜索词——无论模型提炼出了什么，都不能把玩家要问的
+            // 物品本身丢掉（否则搜回来的是描述里提到的地名/机器条目）。
+            if (itemName != null && !itemName.isBlank()) {
+                List<String> withItem = new ArrayList<>();
+                withItem.add(itemName);
+                if (queries != null) {
+                    for (String t : queries) {
+                        if (t == null || t.isBlank() || t.trim().equalsIgnoreCase(itemName)) {
+                            continue;
+                        }
+                        withItem.add(t.trim());
+                    }
+                }
+                queries = withItem.toArray(new String[0]);
+                LOGGER.info("Wiki 物品问答：物品名已强制为首搜索词「{}」", itemName);
+            }
             LOGGER.info("Wiki 最终搜索词：{}", String.join(" | ", queries));
             if (queries.length == 0) {
                 // 小模型提炼不出专名时不要直接报错：把整句问题当作一个查询投给百科/网页。
@@ -253,7 +277,34 @@ public final class WikiQaEngine {
             }
 
             // ---- 阶段 2：抓 Wiki + 整理资料 --------------------------------
-            List<WikiFetcher.Page> pages = WikiFetcher.fetch(List.of(queries), progress);
+            List<WikiFetcher.Page> pages = new ArrayList<>();
+            if (itemName != null && !itemName.isBlank()) {
+                // 物品名精确条目优先直接抓：相关性搜索有时把物品本身排到很后面
+                // （实测搜 Suspicious Scrap 排第 5），直接按物品名取那条最稳。
+                WikiFetcher.Page exact = WikiFetcher.fetchOne(itemName, progress);
+                if (exact != null) {
+                    pages.add(exact);
+                    LOGGER.info("Wiki 物品问答：直接读取物品条目「{}」", exact.title());
+                }
+            }
+            pages.addAll(WikiFetcher.fetch(List.of(queries), progress));
+            // 物品问答：只要抓到了标题就是该物品的条目，就只拿这些条目当资料；
+            // 同批抓回来的 Glacite Tunnels 之类描述里提到的地名条目不要再掺进去把答案带偏。
+            if (itemName != null && !itemName.isBlank() && !pages.isEmpty()) {
+                List<WikiFetcher.Page> matched = new ArrayList<>();
+                java.util.Set<String> seenTitle = new java.util.LinkedHashSet<>();
+                for (WikiFetcher.Page p : pages) {
+                    if (titleMatchesItem(p.title(), itemName) && seenTitle.add(p.title())) {
+                        matched.add(p);
+                    }
+                }
+                if (!matched.isEmpty()) {
+                    LOGGER.info("Wiki 物品问答：按物品名「{}」聚焦 {} 篇（原 {} 篇）：{}",
+                            itemName, matched.size(), pages.size(),
+                            matched.stream().map(WikiFetcher.Page::title).toList());
+                    pages = matched;
+                }
+            }
             if (pages.isEmpty()) {
                 // 百科没搜到：按优先级走降级路线（问 API / 从网上搜）
                 Result d = degrade(q, "", queries, mode, progress, "百科没搜到条目");
@@ -645,6 +696,35 @@ public final class WikiQaEngine {
             }
         }
         return false;
+    }
+
+    /** 物品问答：条目标题是不是这个物品（容忍简单复数与标题后缀，如 Stabber → Stabber 的复数） */
+    private static boolean titleMatchesItem(String title, String itemName) {
+        if (title == null || itemName == null) {
+            return false;
+        }
+        String t = title.toLowerCase(java.util.Locale.ROOT).trim();
+        String item = itemName.toLowerCase(java.util.Locale.ROOT).trim();
+        if (t.isEmpty() || item.isEmpty()) {
+            return false;
+        }
+        if (t.equals(item) || t.contains(item)) {
+            return true;
+        }
+        // 逐词核对：物品名里每个实词都要能在标题里找到（Scrap ↔ Scraps 由 titleContainsWord 容忍），
+        // 避免标题只匹配其中一个词（如 "Glacite Tunnels" 匹配 "Scrap" 之类）就算命中。
+        String[] words = item.split("[^a-z0-9']+");
+        int checked = 0;
+        for (String w : words) {
+            if (w.length() < 3) {
+                continue;
+            }
+            checked++;
+            if (!titleContainsWord(t, w)) {
+                return false;
+            }
+        }
+        return checked > 0;
     }
 
     /** 本次问答的资料总预算：按模型上下文长度放宽，尽量让整页全文参与整理 */

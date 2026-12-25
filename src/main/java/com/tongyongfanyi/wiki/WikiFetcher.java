@@ -285,6 +285,24 @@ public final class WikiFetcher {
 
     /** list=search：拿候选标题。两个 API 路径都试（不同站点路径不同）。 */
     private static List<String> searchTitles(String[] hosts, String query) {
+        List<String> out = searchTitlesOnce(hosts, query);
+        // 精确词搜不到时试一次前缀通配：Hypixel Wiki 条目 Gustave，玩家/模型常拼成 Gustav；
+        // 实测 srsearch=Gustav → 0 条，srsearch=Gustav* → 第一条就是 Gustave。
+        if (out.isEmpty() && query != null) {
+            String q = query.trim();
+            if (q.length() >= 3 && q.matches("[A-Za-z0-9' _\\-]+") && !q.endsWith("*")) {
+                String wild = q + "*";
+                List<String> alt = searchTitlesOnce(hosts, wild);
+                if (!alt.isEmpty()) {
+                    LOGGER.info("百科搜索「{}」无结果，通配重试「{}」→ {} 条：{}", query, wild, alt.size(), alt);
+                    return alt;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static List<String> searchTitlesOnce(String[] hosts, String query) {
         String q = "action=query&list=search&srsearch=" + enc(query)
                 + "&srlimit=" + HITS_PER_QUERY + "&format=json";
         JsonObject json = api(hosts, q);
@@ -403,13 +421,23 @@ public final class WikiFetcher {
     private static List<Page> fetchWebFallback(List<String> queries, Consumer<String> listener) {
         List<Page> out = new ArrayList<>();
         String[] webHosts = {"https://cn.bing.com", "https://www.bing.com"};
+        boolean hypixel = !isMc();
         for (String q : queries) {
             if (q == null || q.isBlank() || out.size() >= 4) {
                 continue;
             }
             String[] cores = coreTerms(q);
+            // Hypixel 模式下裸英文名会被 Bing 带到无关页面（Gustav → 百度百科「古斯塔夫二世」）。
+            // 查询里补上 Hypixel SkyBlock，并在解析时要求结果文本真的出现这两个词之一。
+            String searchQ = q;
+            if (hypixel) {
+                String low = q.toLowerCase(Locale.ROOT);
+                if (!low.contains("skyblock") && !low.contains("hypixel")) {
+                    searchQ = q + " Hypixel SkyBlock";
+                }
+            }
             for (String host : webHosts) {
-                String url = host + "/search?q=" + enc(q) + "&format=rss";
+                String url = host + "/search?q=" + enc(searchQ) + "&format=rss";
                 try {
                     throttle();
                     HttpRequest req = HttpRequest.newBuilder(URI.create(url))
@@ -423,7 +451,15 @@ public final class WikiFetcher {
                         continue;
                     }
                     List<Page> parsed = parseRss(body, cores);
+                    if (hypixel) {
+                        parsed.removeIf(p -> {
+                            String t = (p.title() + " " + p.extract()).toLowerCase(Locale.ROOT);
+                            return !t.contains("skyblock") && !t.contains("hypixel");
+                        });
+                    }
                     if (!parsed.isEmpty()) {
+                        LOGGER.info("网页搜索「{}」→ {} 条：{}", searchQ, parsed.size(),
+                                parsed.stream().map(Page::title).toList());
                         out.addAll(parsed);
                         break; // 这个 host 有结果，不必试另一个
                     }

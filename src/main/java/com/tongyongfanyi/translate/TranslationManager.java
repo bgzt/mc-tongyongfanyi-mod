@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 import com.tongyongfanyi.config.I18n;
 import com.tongyongfanyi.config.ModConfig;
+import com.tongyongfanyi.local.ModelPacks;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,6 +56,8 @@ public class TranslationManager {
     public static final int CAT_HUD = 4;
     /** 物品大列表界面（REI / JEI / NEU 物品浏览器），量级最大、默认优先级最低 */
     public static final int CAT_ITEM_LIST = 5;
+    /** 告示牌文字：和 HUD 同优先级，但允许「[TALK] / [ INSPECT ]」这类整行方括号交互标签送模型 */
+    public static final int CAT_SIGN = 6;
 
     /**
      * 鼠标悬停物品的 tooltip 专用优先级：比任何用户档位都高
@@ -264,6 +267,11 @@ public class TranslationManager {
         Glossary.setItemNamesEnabled(config.itemNameTable);
         Glossary.reload();
         repairDiskCacheAsync();
+        // 必须在创建翻译器【之前】把选中的模型包定下来：启动时这里比
+        // BundledRuntime.init() 先执行，若 active 为空，ModelPacks.active() 会回退到
+        // 「文件最小的包」（纯文本 0.8B），翻译器就把模型名绑死在纯文本包上，
+        // 设置里选中的视觉包实际根本没被请求（Ollama 日志里加载的是 tyfy-qwen35:0.8b）。
+        ModelPacks.init(config);
         this.translator = createTranslator();
         int threads = initialThreads(config);
         this.executor = new ThreadPoolExecutor(threads, threads, 60L, TimeUnit.SECONDS,
@@ -733,6 +741,8 @@ public class TranslationManager {
     /** 同步查询缓存(内存 + 磁盘) */
     /** 已经尝试过「半翻修复」的缓存键：同一个 key 只重翻一次，避免每帧重复提交 */
     private final Set<String> repairedKeys = ConcurrentHashMap.newKeySet();
+    /** 已因「孤立单字母残留」重翻过一次的缓存键（只给一次机会，防止合法单字母死循环） */
+    private final Set<String> strayKeys = ConcurrentHashMap.newKeySet();
 
     /** 译文里允许保留的英文（品牌名、平台名、常规缩写） */
     private static final Set<String> KEEP_WORDS = Set.of(
@@ -820,6 +830,17 @@ public class TranslationManager {
         // 磁盘缓存里那一大批「半翻」条目（兔子 Bro、Boost 没翻、右键点击 to 打开袋子）
         // 在这里当场补掉，并把补好的结果写回缓存 —— 不调用模型、不用等下一轮重翻。
         // 补表后这条路径能让旧缓存自愈，未翻词清单也不会反复报同一批词。
+        // 但先拦下「幻觉字母」：旧 jev 决策模型会把单词首字母当译文
+        // （attribute → A 属性、clear → C 清、Fossil Excavator → F 型挖掘机），
+        // 这种不是靠删字母能修好的，直接当未命中让当前模型重翻。
+        if (hasHallucinatedLetter(text, clean)) {
+            if (strayKeys.size() > 4000) {
+                strayKeys.clear();
+            }
+            if (strayKeys.add(key)) {
+                return null;
+            }
+        }
         String repaired = Glossary.repair(clean, Set.of(), glossaryExactOn());
         // 旧缓存里模型把 ➜ / → / ⏣ 当标点吃掉了：按原相对位置补回来并回写磁盘，
         // 让计分板、菜单的箭头不再「翻译完就消失」，也不必手动清缓存。
@@ -869,6 +890,18 @@ public class TranslationManager {
                 repairedKeys.clear();
             }
             if (repairedKeys.add(key)) {
+                return null;
+            }
+        }
+        // 旧版 jev 决策模型遗留的垃圾缓存：汉字译文里夹着孤立单字母
+        // （「B 块数据」「C 清」「F 型挖掘机」「蜘蛛's 靴子」）。
+        // 现在的官方模型不会这么译，读到时当未命中重翻一次；同一个 key 只试一次，
+        // 免得「按 A 键」这类合法单字母被反复重翻。
+        if (hasStrayLetter(result)) {
+            if (strayKeys.size() > 4000) {
+                strayKeys.clear();
+            }
+            if (strayKeys.add(key)) {
                 return null;
             }
         }
@@ -1297,6 +1330,62 @@ public class TranslationManager {
         return CJK.matcher(body).find() && DANGLING_EN.matcher(body).find();
     }
 
+    /**
+     * 汉字译文里是否夹着孤立单字母（旧 jev 决策模型留下的垃圾：「B 块数据」「C 清」
+     * 「F 型挖掘机」「蜘蛛's 靴子」）。
+     *
+     * <p>排除项：{@code x/X}（数量后缀 3x）、{@code I/V}（罗马数字等级）、网址、命令、
+     * 长 ID、{@code N/A}。{@code A} 等按键名/评级不在这里豁免——命中后只重翻一次，
+     * 模型仍给出同样结果就会放行（见 {@code strayKeys}）。
+     */
+    private static boolean hasStrayLetter(String value) {
+        if (value == null || !CJK.matcher(value).find()) {
+            return false;
+        }
+        String body = SECTION_CODE.matcher(value).replaceAll(" ");
+        body = ANY_SEGMENT.matcher(body).replaceAll(" ");
+        body = KEEP_ENGLISH.matcher(body).replaceAll(" ");
+        body = stripIds(body.replace("N/A", " "));
+        Matcher m = LONE_LETTER.matcher(body);
+        while (m.find()) {
+            String ch = m.group(1);
+            if ("x".equals(ch) || "X".equals(ch) || "I".equals(ch) || "V".equals(ch)) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 译文里的孤立单字母是不是模型「凭空造出来的」：原文里根本没有这个字母单独出现。
+     * 旧 jev 决策模型爱输出选项字母（attribute → A 属性、clear → C 清）。
+     * 这类缓存值直接当未命中，交回给当前模型重翻，而不是删掉字母留下残缺句。
+     */
+    private static boolean hasHallucinatedLetter(String source, String translated) {
+        if (translated == null || source == null || !CJK.matcher(translated).find()) {
+            return false;
+        }
+        String out = SECTION_CODE.matcher(translated).replaceAll(" ");
+        out = ANY_SEGMENT.matcher(out).replaceAll(" ");
+        out = KEEP_ENGLISH.matcher(out).replaceAll(" ");
+        String src = SECTION_CODE.matcher(source).replaceAll(" ");
+        Matcher m = LONE_LETTER.matcher(out);
+        while (m.find()) {
+            String ch = m.group(1);
+            if ("x".equals(ch) || "X".equals(ch) || "I".equals(ch) || "V".equals(ch)) {
+                continue;
+            }
+            Pattern standalone = Pattern.compile(
+                    "(?<![A-Za-z0-9])" + Pattern.quote(ch) + "(?![A-Za-z0-9])",
+                    Pattern.CASE_INSENSITIVE);
+            if (!standalone.matcher(src).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 统计英文单词（≥3 个连续字母）个数 */
     private static int englishWordCount(String s) {
         if (s == null) {
@@ -1620,7 +1709,8 @@ public class TranslationManager {
 
     /** 异步翻译：按来源类别取用户设定的优先级，结果经回调返回 */
     public void translateAsync(String text, TranslationCallback callback, int category) {
-        submitTranslate(text, callback, queuePriority(category), category == CAT_CHAT);
+        submitTranslate(text, callback, queuePriority(category), category == CAT_CHAT,
+                category == CAT_SIGN);
     }
 
     /** 异步翻译（默认按 HUD 档位） */
@@ -2024,6 +2114,12 @@ public class TranslationManager {
 
     /** ID 形态：含下划线、含数字、或第 2 个字母起有大写（驼峰） */
     private static boolean looksLikeIdentifier(String w) {
+        // 全大写纯字母是喊话标题 / 交互按钮 / 系统提示（FIRE SALE、PROGRESS SAVED、[TALK]），
+        // 不是驼峰 ID；TextRules 里也特意把全大写算作外文实词。
+        // 队伍标签 [TFT] [BROKE] 由更早的 TAG_ONLY 拦着，不会因此被放行。
+        if (w.matches("[A-Z]{2,}")) {
+            return false;
+        }
         if (w.indexOf('_') >= 0 || w.matches(".*\\d.*")) {
             return true;
         }
@@ -2146,6 +2242,16 @@ public class TranslationManager {
     }
 
     private void submitTranslate(String text, TranslationCallback callback, int priority, boolean chat) {
+        submitTranslate(text, callback, priority, chat, false);
+    }
+
+    /**
+     * @param allowTagOnly 告示牌用：整行是 {@code [TALK]} / {@code [ INSPECT ]} 这类交互标签时
+     *                     仍要翻译；聊天/计分板保持 {@code TAG_ONLY} 拦截，免得队伍标签
+     *                     {@code [TFT] [BROKE]} 反复送模型。
+     */
+    private void submitTranslate(String text, TranslationCallback callback, int priority,
+                                 boolean chat, boolean allowTagOnly) {
         // 鼠标正悬停在某个物品上：它的 tooltip 插到队头。
         // 玩家此刻眼睛盯着这几行，等的是它，不是背景里的计分板；
         // 而且 tooltip 只在该物品被指着时才构建，信号很干净（见 ItemStackMixin）。
@@ -2158,7 +2264,7 @@ public class TranslationManager {
             return;
         }
         // 网址、纯数字/标点/装饰、None 这类没有任何可译内容的行不进队列
-        if (noTranslatableContent(text)) {
+        if (!allowTagOnly && noTranslatableContent(text)) {
             callback.onResult(text);
             return;
         }
@@ -2651,6 +2757,7 @@ public class TranslationManager {
         // 把重试计数和「已修过一次」的标记一起清掉，不用玩家手动清缓存。
         attempts.clear();
         repairedKeys.clear();
+        strayKeys.clear();
         // 按当前后端选线程数：这里以前写死 config.translationThreads，
         // 在 API 模式下 reload 会把并发又拉回本地那个 1
         applyThreadCounts();
@@ -2764,6 +2871,8 @@ public class TranslationManager {
     /** 任意位置的 [数字] 分段标记（SEGMENT_MARK 只认行首，这里用来数个数） */
     private static final Pattern ANY_SEGMENT = Pattern.compile("\\[\\d+\\]");
     private static final Pattern ENGLISH_WORD = Pattern.compile("[A-Za-z]{3,}");
+    /** 译文里孤立出现的单个拉丁字母（前后都不是字母/数字） */
+    private static final Pattern LONE_LETTER = Pattern.compile("(?<![A-Za-z0-9])([A-Za-z])(?![A-Za-z0-9])");
     /** 下划线 ID 的「下划线 + 字母」，用来把 Real_corni 还原成 RealCorni 再判驼峰 */
     private static final Pattern UNDERSCORE_LETTER = Pattern.compile("_([A-Za-z])");
 

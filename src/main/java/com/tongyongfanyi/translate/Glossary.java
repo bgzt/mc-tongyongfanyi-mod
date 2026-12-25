@@ -1143,8 +1143,24 @@ public final class Glossary {
 
     /** 中文译文里夹着的孤立英文功能词：{@code 右键点击 to 打开袋子} */
     private static final Pattern DANGLING_WORD = Pattern.compile(
-            "(?<![A-Za-z])(?:of|the|into|and|to|for|from|with|in|on|by|a|an)(?![A-Za-z])",
+            "(?<![A-Za-z])(?:of|the|into|and|to|for|from|with|in|on|by)(?![A-Za-z])",
             Pattern.CASE_INSENSITIVE);
+    /**
+     * 单独残留的小写冠词：{@code Craft a Talisman of Coins → 合成 a 金钱护符}。
+     *
+     * <p>为什么单独拆出来、不再混在 {@link #DANGLING_WORD} 里：
+     * 旧实现要求译文里先有 2 个以上拉丁字母才进 repair（{@code LATIN_HERE}），
+     * 于是只剩一个 {@code a} 的译文直接跳过修复，永远停在缓存里。
+     * 小写 {@code a/an} 在中文译文里不可能是正常内容，任意位置都清掉。
+     */
+    private static final Pattern DANGLING_ARTICLE_LOWER = Pattern.compile(
+            "(?<![A-Za-z0-9])(?:an|a)(?![A-Za-z0-9])");
+    /**
+     * 句首/符号后的大写冠词 A/An：{@code A green viscous substance → A 绿色黏性物质}。
+     * 只删除前面不是汉字的那些（{@code 按 A 键} / {@code 等级 A} 这类按键名、评级要保留）。
+     */
+    private static final Pattern DANGLING_ARTICLE_UPPER = Pattern.compile(
+            "(?<![A-Za-z0-9])An?(?=\\s+[\\u4e00-\\u9fff])");
 
     /**
      * 小模型整句只翻一半时照抄下来的小写功能词：
@@ -1160,6 +1176,8 @@ public final class Glossary {
                     + "|is|are|was|were|been|will|would|can|could)(?![A-Za-z])");
     private static final Pattern HAN_HERE = Pattern.compile("[\\u4e00-\\u9fa5]");
     private static final Pattern LATIN_HERE = Pattern.compile("[A-Za-z]{2,}");
+    /** 单个拉丁字母也算：单独残留的 a / A 只有 1 个字母，不能因为 LATIN_HERE 直接跳过清理 */
+    private static final Pattern ANY_LATIN = Pattern.compile("[A-Za-z]");
     private static final Pattern EMPTY_QUOTES = Pattern.compile("《[\\s\\u3000]*》");
     private static final Pattern PAIRED_QUOTES = Pattern.compile("《([^《》]*)》");
 
@@ -1209,6 +1227,27 @@ public final class Glossary {
      * @param useGlossary 是否做术语表补全。设置里关掉「术语固定译名」时不补，
      *                    但悬空功能词清理照做（那一层跟术语表无关）。
      */
+    /**
+     * 去掉句首/符号后的残留大写冠词 A/An，但保留「按 A 键」「等级 A」这类
+     * 前面已有汉字的按键名/评级。{@code A 绿色黏性物质 → 绿色黏性物质}。
+     */
+    private static String stripUpperArticle(String s) {
+        if (s == null || s.isEmpty()) {
+            return s;
+        }
+        Matcher m = DANGLING_ARTICLE_UPPER.matcher(s);
+        StringBuilder sb = new StringBuilder(s.length());
+        while (m.find()) {
+            String before = s.substring(0, m.start()).replaceAll("\\s+$", "");
+            boolean afterHan = !before.isEmpty()
+                    && before.charAt(before.length() - 1) >= 0x4e00
+                    && before.charAt(before.length() - 1) <= 0x9fff;
+            m.appendReplacement(sb, afterHan ? Matcher.quoteReplacement(m.group()) : " ");
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
     public static String repair(String translated, Set<String> skip, boolean useGlossary) {
         if (translated == null) {
             return null;
@@ -1217,12 +1256,14 @@ public final class Glossary {
         // 「持有物品常见于《》中」一个拉丁字母都没有，会被判成不用修而原样留下。
         translated = EMPTY_QUOTES.matcher(translated).replaceAll("");
         if (!HAN_HERE.matcher(translated).find()
-                || !LATIN_HERE.matcher(translated).find()) {
+                || !ANY_LATIN.matcher(translated).find()) {
             return translated;
         }
         String out = useGlossary ? postfix(translated, skip) : translated;
         if (HAN_HERE.matcher(out).find()) {
             out = DANGLING_WORD.matcher(out).replaceAll("");
+            out = DANGLING_ARTICLE_LOWER.matcher(out).replaceAll(" ");
+            out = stripUpperArticle(out);
             out = DANGLING_FUNC.matcher(out).replaceAll("");
             out = out.replaceAll("[ \\t]{2,}", " ").trim();
         }

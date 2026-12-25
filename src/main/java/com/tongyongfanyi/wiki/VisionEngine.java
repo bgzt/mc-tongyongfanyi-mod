@@ -190,6 +190,9 @@ public final class VisionEngine {
         } catch (Exception e) {
             LOGGER.info("框选画面识别失败：{}", e.toString());
         }
+        if (!usedVision) {
+            LOGGER.info("框选画面视觉识别无有效输出，仅用游戏内文字（OCR）");
+        }
         String merged = (usedVision && !inGame.isBlank())
                 ? visionText + "\n【游戏内文字（辅助参考，以画面为准）】\n" + inGame
                 : merge(inGame, visionText);

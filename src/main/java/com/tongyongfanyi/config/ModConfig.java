@@ -243,6 +243,15 @@ public class ModConfig {
     public boolean localThinking = false;
 
     /**
+     * 识图（视觉模型）是否开思考，默认关。
+     *
+     * <p>官方基准与社区实测中，截图 OCR 类感知任务关思考反而更准（0.8B：OCRBench 79.1 vs 74.5、
+     * CC-OCR 66.7 vs 63.2）；开思考更慢且更容易把输出预算耗光返回空。留在设置页只是给
+     * 需要看图推理（认造型/图表）的玩家一个开关，默认关。
+     */
+    public boolean localVisionThinking = false;
+
+    /**
      * 闲置多久之后释放模型显存（分钟，0 = 不释放）。
      *
      * <p>模型常驻显存约 1.6GB，挂着不动也占着。默认 10 分钟没有任何翻译请求就把它卸掉，
@@ -259,6 +268,18 @@ public class ModConfig {
      * 空 = 自动选按显示名排序的第一个。设置页「模型包」下拉会写这里。
      */
     public String modelPack = "";
+
+    /**
+     * 自定义模型目录（玩家在「模型选择」页自己选的文件夹）。空 = 未设置。
+     *
+     * <p>该文件夹下放的两类东西都能被模型选择页扫描到：
+     * <ul>
+     *   <li>模组模型包 zip（内部含 {@code tongyongfanyi/model.properties}，文件名不限）；</li>
+     *   <li>Ollama 能识别的模型目录（含 {@code manifests/} 与 {@code blobs/}）。</li>
+     * </ul>
+     * 选中的是这里的 Ollama 模型时，启动本地服务会把 {@code OLLAMA_MODELS} 指向该目录。
+     */
+    public String customModelPath = "";
 
     /**
      * Ollama 运行时来源：

@@ -76,9 +76,45 @@ public final class BundledRuntime {
         FAILED
     }
 
-    private static final HttpClient HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(3))
-            .build();
+    /**
+     * 只连本机 Ollama 的 HTTP 客户端：强制直连，绕过系统代理。
+     *
+     * <p>游戏 JVM 常带 {@code -Djava.net.useSystemProxies=true}，此时 Java 的默认
+     * ProxySelector 会把 127.0.0.1:11634 也交给 Windows 系统代理（实测 ProxyOverride 里的
+     * 127.* 例外并不生效），代理回 502/超时，表现为「本地模型返回 502」和「模型服务启动超时」
+     * （Ollama 日志里根本没有这些请求）。
+     */
+    public static HttpClient loopbackHttpClient(Duration connectTimeout) {
+        return HttpClient.newBuilder()
+                .connectTimeout(connectTimeout)
+                .proxy(new java.net.ProxySelector() {
+                    @Override
+                    public java.util.List<java.net.Proxy> select(java.net.URI uri) {
+                        return java.util.List.of(java.net.Proxy.NO_PROXY);
+                    }
+
+                    @Override
+                    public void connectFailed(java.net.URI uri, java.net.SocketAddress sa, java.io.IOException ioe) {
+                    }
+                })
+                .build();
+    }
+
+    /** 目标地址是回环（127.0.0.1 / localhost / ::1）时强制直连，其余地址沿用默认（可走系统代理）。 */
+    public static HttpClient httpClientFor(String baseUrl, Duration connectTimeout) {
+        boolean loopback = false;
+        try {
+            String host = URI.create(baseUrl).getHost();
+            loopback = host != null && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
+                    || "::1".equals(host) || "[::1]".equals(host));
+        } catch (RuntimeException ignored) {
+            // 解析不了按非回环处理
+        }
+        return loopback ? loopbackHttpClient(connectTimeout)
+                : HttpClient.newBuilder().connectTimeout(connectTimeout).build();
+    }
+
+    private static final HttpClient HTTP = loopbackHttpClient(Duration.ofSeconds(3));
 
     /**
      * 全模组唯一的上下文长度，<b>所有</b>发往 Ollama 的推理请求都必须用它。
@@ -890,7 +926,7 @@ public final class BundledRuntime {
             // 先确定用哪个模型包（mods 里的通用 zip），再清掉上一次的模型名缓存：
             // 设置页切换模型包后要重启服务，模型名/payload 来源都必须跟着换。
             ModelPacks.init(config);
-            modelProps = null;
+            invalidateModelProps();
             state = State.PREPARING;
             error = "";
             gpuActive = false;
@@ -933,7 +969,26 @@ public final class BundledRuntime {
             boolean hasPayload = selfPayloadPresent() || (pack != null && pack.hasPayload());
             Path exe;
             Path models;
-            if (!hasPayload) {
+            // 自定义路径里的 Ollama 模型（模型选择页选的文件夹）：选中的模型在自定义目录里，
+            // 就把 Ollama 的模型目录直接指到那里（重启生效）；不解包、也不再读默认模型目录。
+            Path customModels = customOllamaDirFor(config);
+            if (customModels != null) {
+                backend = useLocal ? "本机 Ollama（自定义模型目录）"
+                        : "内置运行时（" + RuntimePacks.currentKey() + "）";
+                if (useLocal) {
+                    exe = local;
+                } else {
+                    status = "正在解包内置运行时…";
+                    extractRuntime(root);
+                    exe = root.resolve("ollama").resolve(RuntimePacks.exeName());
+                    if (!Files.isRegularFile(exe)) {
+                        throw new IOException("运行时解包不完整，缺少 " + RuntimePacks.exeName()
+                                + "（平台 " + RuntimePacks.currentKey() + "）");
+                    }
+                }
+                models = customModels;
+                LOGGER.info("使用自定义模型目录作为 OLLAMA_MODELS: {}", models);
+            } else if (!hasPayload) {
                 // 模型包里只有模型名、没有权重（玩家自己 ollama pull 的模型）：
                 // 直接复用本机 Ollama 的模型目录，不解压也不复制。
                 if (local == null) {
@@ -1384,6 +1439,38 @@ public final class BundledRuntime {
         return Path.of(home, ".ollama", "models");
     }
 
+    /**
+     * 若玩家在「模型选择」页选了<b>自定义路径</b>里的 Ollama 模型（activeModel 非空且能在该
+     * 目录的 manifests 里找到），返回那个 Ollama 模型根目录（含 manifests/blobs）；
+     * 否则返回 null，走原有的模型包/本机目录逻辑。
+     */
+    private static Path customOllamaDirFor(ModConfig config) {
+        if (config == null || config.activeModel == null || config.activeModel.isBlank()) {
+            return null;
+        }
+        String raw = config.customModelPath == null ? "" : config.customModelPath.trim();
+        if (raw.isEmpty()) {
+            return null;
+        }
+        Path dir;
+        try {
+            dir = Path.of(raw);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        Path root = OllamaModels.resolveModelsRoot(dir);
+        if (root == null) {
+            return null;
+        }
+        String want = config.activeModel.trim();
+        for (OllamaModels.Model m : OllamaModels.listFromDir(root)) {
+            if (m.name().equalsIgnoreCase(want)) {
+                return root;
+            }
+        }
+        return null;
+    }
+
     /** 找一个没被占用的端口 */
     private static int pickPort() {
         for (int i = 0; i < PORT_TRIES; i++) {
@@ -1606,15 +1693,22 @@ public final class BundledRuntime {
     }
 
     private static volatile Properties modelProps;
+    /** modelProps 对应的模型包；切换模型包后必须重读，不能一直用旧包的模型名 */
+    private static volatile ModelPacks.Pack modelPropsPack;
+
+    public static void invalidateModelProps() {
+        modelProps = null;
+        modelPropsPack = null;
+    }
 
     private static Properties loadModelProps() {
         Properties p = modelProps;
-        if (p != null) {
-            return p;
-        }
-        p = new Properties();
-        // 旧单包：模型信息跟着代码包走；拆包：从 mods 里选中的通用模型包读。
         if (selfPayloadPresent()) {
+            if (p != null) {
+                return p;
+            }
+            p = new Properties();
+            // 旧单包：模型信息跟着代码包走；拆包：从 mods 里选中的通用模型包读。
             try (InputStream in = BundledRuntime.class.getClassLoader().getResourceAsStream(MODEL_PROPS)) {
                 if (in != null) {
                     p.load(new java.io.InputStreamReader(in, StandardCharsets.UTF_8));
@@ -1622,13 +1716,19 @@ public final class BundledRuntime {
             } catch (Exception e) {
                 LOGGER.warn("读取 model.properties 失败: {}", e.toString());
             }
-        } else {
-            ModelPacks.Pack pack = ModelPacks.active();
-            if (pack != null) {
-                p.putAll(pack.props());
-            }
+            modelProps = p;
+            return p;
+        }
+        ModelPacks.Pack pack = ModelPacks.active();
+        if (p != null && modelPropsPack == pack) {
+            return p;
+        }
+        p = new Properties();
+        if (pack != null) {
+            p.putAll(pack.props());
         }
         modelProps = p;
+        modelPropsPack = pack;
         return p;
     }
 

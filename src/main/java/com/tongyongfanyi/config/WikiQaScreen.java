@@ -313,6 +313,8 @@ public class WikiQaScreen extends Screen {
     private boolean warnDismissed;
     /** 打开后立即用悬停物品信息查询（物品问答快捷键触发） */
     private String itemQueryOnOpen;
+    /** 悬停物品名（tooltip 第一行原文）；随 itemQueryOnOpen 一起消费 */
+    private String itemNameOnOpen = "";
     /** 当前问答围绕的物品上下文：后续追问自动带上，玩家不用重复输入物品名 */
     private String itemContext = "";
     /** 最近一次识图识别到的画面内容：后续短追问（如"这是谁"）自动带上 */
@@ -327,9 +329,12 @@ public class WikiQaScreen extends Screen {
 
     /**
      * 由「物品问答」快捷键调用：打开面板后立即用悬停气泡里的文字发起查询。
-     * 不解析物品名/前缀——原样交给模型，让它自己从 Wiki 提炼搜索词。
+     * {@code itemName} 是 tooltip 第一行的物品名原文，{@code itemText} 是整块 tooltip 各行原文。
+     * 不解析物品名/前缀——原样交给模型，但物品名会单独标出来（之前的链路把首行弄丢了，
+     * 0.8B 只拿描述里的地名当搜索词，搜出别的条目）。
      */
-    public void itemQueryOnOpen(String itemText) {
+    public void itemQueryOnOpen(String itemName, String itemText) {
+        this.itemNameOnOpen = itemName == null ? "" : itemName.trim();
         this.itemQueryOnOpen = itemText == null ? "" : itemText.trim();
     }
 
@@ -479,22 +484,28 @@ public class WikiQaScreen extends Screen {
     private void consumePendingOpenActions() {
         if (itemQueryOnOpen != null && !itemQueryOnOpen.isEmpty()) {
             final String q = itemQueryOnOpen;
+            final String name = itemNameOnOpen == null ? "" : itemNameOnOpen;
             itemQueryOnOpen = null;
+            itemNameOnOpen = "";
             if (minecraft != null) {
-                minecraft.execute(() -> startItemQuery(q));
+                minecraft.execute(() -> startItemQuery(name, q));
             }
         }
     }
 
     /** 用悬停物品信息发起首次查询，并把这段记为后续追问的上下文 */
-    private void startItemQuery(String itemInfo) {
+    private void startItemQuery(String itemName, String itemInfo) {
         itemContext = itemInfo;
+        String name = itemName == null ? "" : itemName.trim();
         if (input != null) {
             // 输入框保留物品信息，玩家可在后面直接追问（如"… 怎么合成"）
-            input.setValue("关于这个物品「" + itemInfo + "」：");
+            input.setValue(name.isEmpty() ? "关于这个物品「" + itemInfo + "」："
+                    : "关于「" + name + "」：");
         }
-        // 让模型自己从这段原文里提炼搜索词（附魔/前缀/命名空间都不用我们处理）
-        String question = "请介绍这个《我的世界》物品/方块，并说明它的用途和获取方式：\n" + itemInfo;
+        // 把物品名单独标成「物品名：」行：阶段1 的小模型经常只盯着描述里的地名/机器名，
+        // 把第一行物品名丢掉；WikiQaEngine 也会读这个标记把物品名强制放进首搜索词。
+        String question = (name.isEmpty() ? "" : "物品名：" + name + "\n")
+                + "请介绍这个《我的世界》物品/方块，并说明它的用途和获取方式：\n" + itemInfo;
         askQuestion(question);
     }
 
@@ -716,16 +727,28 @@ public class WikiQaScreen extends Screen {
             mc.execute(() -> {
                 busy = false;
                 String terms = r.searchTerms().isEmpty() ? "" : String.join(" ", r.searchTerms());
-                if (!terms.isBlank()) {
-                    visionContext = terms;
+                // 只带 searchTerms 不够：识图原文里的 NPC 名/任务名若没被抽成搜索词就会丢
+                // （例如截到角色但只抽出 skyblock，模型压根不知道画面里是 Gustave）。
+                // 把识别原文（截短）一并带进问题，让阶段1 自己判断哪个才是专名。
+                String recognized = r.recognized() == null ? ""
+                        : r.recognized().replaceAll("\\s+", " ").trim();
+                if (recognized.length() > 300) {
+                    recognized = recognized.substring(0, 300) + "…";
+                }
+                String ctx = terms;
+                if (!recognized.isBlank() && !recognized.equals(terms)) {
+                    ctx = ctx.isBlank() ? recognized : ctx + "（识别原文：" + recognized + "）";
+                }
+                if (!ctx.isBlank()) {
+                    visionContext = ctx.length() > 300 ? ctx.substring(0, 300) : ctx;
                 }
                 String q;
-                if (!typed.isBlank() && !terms.isBlank()) {
-                    q = typed + "（附带的截图里是：" + terms + "）";
+                if (!typed.isBlank() && !ctx.isBlank()) {
+                    q = typed + "（附带的截图里是：" + ctx + "）";
                 } else if (!typed.isBlank()) {
                     q = typed;
-                } else if (!terms.isBlank()) {
-                    q = I18n.t("wikiqa.region_question") + "（画面框选区里是：" + terms + "）";
+                } else if (!ctx.isBlank()) {
+                    q = I18n.t("wikiqa.region_question") + "（画面框选区里是：" + ctx + "）";
                 } else {
                     status = I18n.t("wikiqa.vision_nothing");
                     updateButtons();

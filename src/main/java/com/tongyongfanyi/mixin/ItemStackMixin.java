@@ -303,9 +303,26 @@ public abstract class ItemStackMixin {
         return lowerStart || punctTail;
     }
 
+    /**
+     * 这一行是否已经是中日韩文字（用于避免把「中文译文/本来就是中文的行」再合并翻译）。
+     *
+     * <p>以前写成 {@code c >= 0x2E80} 一刀切，把 Hypixel 的字体图标也算了进来：
+     * 服务器大量使用私用区字符（U+E000–U+F8FF，例如 {@code \ue067} 这类传送点/货币图标）
+     * 作为字形占位。带图标的两行会被误判成「已是中文」而拒绝合并，
+     * {@code A merchant in the \ue067 Golemforge} + {@code village sells one.} 只能逐行翻译，
+     * 于是被劈成「在戈勒姆锻造厂的一个商人」+「村庄出售一.」两个残句。
+     * 图标不是文字，这里只认真正的 CJK 区块。
+     */
     private static boolean tyfy$hasCjk(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            if (s.charAt(i) >= 0x2E80) {
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            if ((cp >= 0x3400 && cp <= 0x4DBF)       // CJK 扩展 A
+                    || (cp >= 0x4E00 && cp <= 0x9FFF)  // CJK 统一表意
+                    || (cp >= 0xF900 && cp <= 0xFAFF)  // CJK 兼容表意
+                    || (cp >= 0x3040 && cp <= 0x30FF)  // 平假名 / 片假名
+                    || (cp >= 0xAC00 && cp <= 0xD7AF)  // 谚文音节
+                    || (cp >= 0x20000 && cp <= 0x2FA1F)) { // 扩展 B~F / 兼容补充
                 return true;
             }
         }

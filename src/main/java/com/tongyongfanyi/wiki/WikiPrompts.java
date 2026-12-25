@@ -38,11 +38,14 @@ public final class WikiPrompts {
                 + "\n3. 不要解释。问题里已有的专名照抄；中文问题给中文词即可（会搜中文百科）。"
                 + "\n4. 若是某个具体故障/报错，抽其中的核心机制名作为关键词。"
                 + "\n5. 玩家若在问题里说\"用中文/英文回答\"等语言要求，那是回答的要求，不是搜索词——忽略它，只提取游戏相关内容。"
+                + "\n6. 问题里若写着「物品名：X」（物品问答），第一个搜索词必须原样用 X，它才是玩家要问的东西；"
+                + "描述里的地名、机器名、掉落物只能排在后面，不能替代物品名。"
                 + "\n\n例子："
                 + "\n问：钻石镐怎么合成？"
                 + "\n答：SEARCH: 钻石镐 | Diamond Pickaxe"
                 + "\n问：末影龙怎么打？"
-                + "\n答：SEARCH: 末影龙 | Ender Dragon";
+                + "\n答：SEARCH: 末影龙 | Ender Dragon"
+                + "\n问：物品名：Suspicious Scrap\nFound within the deepest depths of the Glacite Tunnels. Place in the Fossil Excavator...\n答：SEARCH: Suspicious Scrap | Glacite Tunnels | Fossil Excavator";
     }
 
     /** 阶段 1：把玩家的自然语言问题变成 1~3 个英文搜索词（Hypixel SkyBlock） */
@@ -63,6 +66,9 @@ public final class WikiPrompts {
                 + "例如「有什么加夜视的护符/装备」→ Night Vision | Accessory | Charm。"
                 + "\n7. 不要拿 Shield、Armor、Weapon、Item、Equipment 这类泛词单独凑数（除非玩家问的就是这类物品）；"
                 + "效果词和类别词要配对出现。"
+                + "\n8. 问题里若写着「物品名：X」（物品问答），第一个搜索词必须原样用 X（物品名），"
+                + "它才是玩家要问的东西；物品说明里的地名、机器名、材料名（如 Glacite Tunnels、Fossil Excavator）"
+                + "只能排在后面，不能替代物品名。"
                 + "\n\n例子："
                 + "\n问：Hyperion 是干嘛的？"
                 + "\n答：SEARCH: Hyperion"
@@ -71,7 +77,9 @@ public final class WikiPrompts {
                 + "\n问：找一下跟夜视有关的护符"
                 + "\n答：SEARCH: Night Vision | Accessory | Charm"
                 + "\n问：有什么装备能加挖掘速度？"
-                + "\n答：SEARCH: Mining Speed | Armor | Equipment";
+                + "\n答：SEARCH: Mining Speed | Armor | Equipment"
+                + "\n问：物品名：Suspicious Scrap\nFound within the deepest depths of the Glacite Tunnels. Place in the Fossil Excavator...\n"
+                + "答：SEARCH: Suspicious Scrap | Glacite Tunnels | Fossil Excavator";
     }
 
     /** 阶段 2/3 的提示词，按问答模式切换（默认中文，保留兼容） */
@@ -218,6 +226,25 @@ public final class WikiPrompts {
     /** 阶段 1 的 user 消息 */
     public static String searchUser(String question) {
         return "玩家问题：" + question + "\n请只输出一行 SEARCH: 搜索词（这是检索指令，不是回答玩家的问题）。";
+    }
+
+    /**
+     * 从问题里取「物品名：X」标记（物品问答快捷键拼进去的首行物品名）。
+     * 没有这个标记返回 null。有标记时检索链路会强制把 X 放在首搜索词，
+     * 不依赖 0.8B 模型自己保留物品名。
+     */
+    public static String extractItemName(String question) {
+        if (question == null || question.isEmpty()) {
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?m)^[ \\t]*物品名[ \\t]*[:：][ \\t]*(.+?)[ \\t]*$")
+                .matcher(question);
+        if (!m.find()) {
+            return null;
+        }
+        String name = m.group(1).trim();
+        return name.isEmpty() ? null : name;
     }
 
     /** 从模型输出里提取 SEARCH 关键词列表；解析失败返回 null */

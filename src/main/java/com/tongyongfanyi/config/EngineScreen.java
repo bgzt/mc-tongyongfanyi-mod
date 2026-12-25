@@ -86,6 +86,18 @@ public class EngineScreen extends BaseSettingsScreen {
         thinkButton.setTooltip(Tooltip.create(I18n.c("tip.thinking_slow")));
         put(thinkButton);
 
+        boolean[] visionThink = {draft.localVisionThinking};
+        Button visionThinkButton = Button.builder(
+                        stateText(I18n.t("field.vision_thinking"), visionThink[0]), btn -> {
+                            visionThink[0] = !visionThink[0];
+                            draft.localVisionThinking = visionThink[0];
+                            dirty.add("localVisionThinking");
+                            btn.setMessage(stateText(I18n.t("field.vision_thinking"), visionThink[0]));
+                        })
+                .bounds(0, 0, FIELD_W, FIELD_H).build();
+        visionThinkButton.setTooltip(Tooltip.create(I18n.c("tip.vision_thinking")));
+        put(visionThinkButton);
+
         List<Integer> idleOptions = withCurrent(IDLE_RELEASES, draft.idleReleaseMinutes);
         put(CycleButton.<Integer>builder(
                         value -> Component.literal(value <= 0

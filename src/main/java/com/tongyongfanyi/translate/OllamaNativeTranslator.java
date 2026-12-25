@@ -143,9 +143,12 @@ public class OllamaNativeTranslator {
         user.add("images", images);
         messages.add(user);
         payload.add("messages", messages);
+        // 识图默认关思考（Qwen3.5 视觉版默认会先写 reasoning，输出预算会被思考吃光、content 为空）；
+        // 设置页「本地引擎 → 识图思考」可手动开。输出上限给 2K，开思考时也留出正文空间。
+        payload.addProperty("think", visionThinking);
         JsonObject options = new JsonObject();
         options.addProperty("num_ctx", BundledRuntime.numCtx());
-        options.addProperty("num_predict", 512);
+        options.addProperty("num_predict", 2048);
         addCpuThreadsOption(options);
         payload.add("options", options);
 
@@ -307,57 +310,74 @@ public class OllamaNativeTranslator {
     }
 
     private String postOpenAi(String system, String userText, double temperature, int maxTokens) throws Exception {
-        JsonObject payload = new JsonObject();
-        payload.addProperty("model", model);
-        payload.addProperty("stream", false);
-        payload.addProperty("temperature", temperature);
-        payload.addProperty("max_tokens", maxTokens);
-        // 思考强度：各家字段名不统一，两个都发，认识的用、不认识的忽略。
+        // 思考强度：各家字段名和枚举不统一，尤其「关闭」这一档最容易踩坑。
         // 翻译默认 off：思考 token 又慢又贵，还会把 max_tokens 挤光导致正文为空。
+        // OpenAI 原生用 "minimal"，而小米 MiMo 等只认 "none"/"low"/"medium"/"high"
+        // （发 "minimal" 会直接 400 reasoning_effort must be one of ...）。
+        // 先按服务商选默认值；若仍因 reasoning_effort 被拒，自动换另一个枚举重试一次。
         boolean thinkingOff = "off".equalsIgnoreCase(apiReasoning);
-        JsonObject thinking = new JsonObject();
-        thinking.addProperty("type", thinkingOff ? "disabled" : "enabled");
-        payload.add("thinking", thinking);
-        payload.addProperty("reasoning_effort", thinkingOff ? "minimal" : apiReasoning);
-
-        JsonArray messages = new JsonArray();
-        JsonObject sys = new JsonObject();
-        sys.addProperty("role", "system");
-        sys.addProperty("content", system);
-        messages.add(sys);
-        JsonObject user = new JsonObject();
-        user.addProperty("role", "user");
-        user.addProperty("content", userText);
-        messages.add(user);
-        payload.add("messages", messages);
+        String host = baseUrl.toLowerCase(java.util.Locale.ROOT);
+        String effort = thinkingOff
+                ? (host.contains("xiaomimimo.com") ? "none" : "minimal")
+                : apiReasoning;
 
         String base = baseUrl.replaceAll("/+$", "");
         // 允许玩家填 https://api.openai.com 或 https://api.openai.com/v1
         String endpoint = base.endsWith("/v1") ? base + "/chat/completions" : base + "/v1/chat/completions";
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(endpoint))
-                .header("Content-Type", "application/json")
-                .timeout(Duration.ofMillis(requestTimeout(userText)))
-                .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8));
-        if (!apiKey.isEmpty()) {
-            builder.header("Authorization", "Bearer " + apiKey);
-        }
-        HttpResponse<String> response = sendSerialized(builder.build());
-        if (response.statusCode() != 200) {
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            JsonObject payload = new JsonObject();
+            payload.addProperty("model", model);
+            payload.addProperty("stream", false);
+            payload.addProperty("temperature", temperature);
+            payload.addProperty("max_tokens", maxTokens);
+            // thinking 是 Anthropic 风格字段，OpenAI 原生会当成未知参数拒绝
+            if (!host.contains("api.openai.com")) {
+                JsonObject thinking = new JsonObject();
+                thinking.addProperty("type", thinkingOff ? "disabled" : "enabled");
+                payload.add("thinking", thinking);
+            }
+            payload.addProperty("reasoning_effort", effort);
+
+            JsonArray messages = new JsonArray();
+            JsonObject sys = new JsonObject();
+            sys.addProperty("role", "system");
+            sys.addProperty("content", system);
+            messages.add(sys);
+            JsonObject user = new JsonObject();
+            user.addProperty("role", "user");
+            user.addProperty("content", userText);
+            messages.add(user);
+            payload.add("messages", messages);
+
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(endpoint))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofMillis(requestTimeout(userText)))
+                    .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8));
+            if (!apiKey.isEmpty()) {
+                builder.header("Authorization", "Bearer " + apiKey);
+            }
+            HttpResponse<String> response = sendSerialized(builder.build());
+            if (response.statusCode() == 200) {
+                JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
+                JsonArray choices = root.getAsJsonArray("choices");
+                if (choices == null || choices.isEmpty()) {
+                    throw new RuntimeException("API 响应里没有 choices");
+                }
+                JsonObject message = choices.get(0).getAsJsonObject().getAsJsonObject("message");
+                String result = message != null && message.has("content") ? message.get("content").getAsString() : "";
+                return result == null || result.isBlank() ? userText : result.trim();
+            }
             String body = response.body() == null ? "" : response.body();
-            if (body.length() > 200) {
-                body = body.substring(0, 200) + "…";
+            String brief = body.length() > 200 ? body.substring(0, 200) + "…" : body;
+            if (attempt == 0 && thinkingOff && body.contains("reasoning_effort")) {
+                effort = "none".equals(effort) ? "minimal" : "none";
+                continue;
             }
             // 绝不能把 Authorization 头写进异常；body 里通常只有 error.message
-            throw new RuntimeException("API 返回 " + response.statusCode() + ": " + body);
+            throw new RuntimeException("API 返回 " + response.statusCode() + ": " + brief);
         }
-        JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-        JsonArray choices = root.getAsJsonArray("choices");
-        if (choices == null || choices.isEmpty()) {
-            throw new RuntimeException("API 响应里没有 choices");
-        }
-        JsonObject message = choices.get(0).getAsJsonObject().getAsJsonObject("message");
-        String result = message != null && message.has("content") ? message.get("content").getAsString() : "";
-        return result == null || result.isBlank() ? userText : result.trim();
+        throw new RuntimeException("API 返回 400: reasoning_effort 不兼容");
     }
 
     /**
@@ -443,8 +463,7 @@ public class OllamaNativeTranslator {
         return result.isBlank() ? userText : result.trim();
     }
 
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))            .build();
+    private final HttpClient http;
     private final String baseUrl;
     private final String model;
     /** 单次请求超时(毫秒)，来自配置 */
@@ -459,6 +478,8 @@ public class OllamaNativeTranslator {
     private final String apiReasoning;
     /** 本地模型是否开思考（Ollama 的 think 参数）；开了延迟会翻几倍 */
     private final boolean localThinking;
+    /** 识图（视觉模型）是否开思考；默认关，截图 OCR 类感知任务关思考更准 */
+    private final boolean visionThinking;
 
     public OllamaNativeTranslator(String baseUrl, String model, int timeoutMs) {
         this(baseUrl, model, timeoutMs, false, null, "openai", "off");
@@ -478,10 +499,19 @@ public class OllamaNativeTranslator {
     public OllamaNativeTranslator(String baseUrl, String model, int timeoutMs,
                                   boolean apiMode, String apiKey,
                                   String apiProtocol, String apiReasoning, boolean localThinking) {
+        this(baseUrl, model, timeoutMs, apiMode, apiKey, apiProtocol, apiReasoning,
+                localThinking, false);
+    }
+
+    public OllamaNativeTranslator(String baseUrl, String model, int timeoutMs,
+                                  boolean apiMode, String apiKey,
+                                  String apiProtocol, String apiReasoning, boolean localThinking,
+                                  boolean visionThinking) {
         this.apiMode = apiMode;
         this.apiProtocol = apiProtocol == null || apiProtocol.isBlank() ? "openai" : apiProtocol;
         this.apiReasoning = apiReasoning == null || apiReasoning.isBlank() ? "off" : apiReasoning;
         this.localThinking = localThinking;
+        this.visionThinking = visionThinking;
         if (apiMode) {
             this.baseUrl = baseUrl == null || baseUrl.isBlank()
                     ? "https://api.deepseek.com" : baseUrl.replaceAll("/+$", "");
@@ -492,6 +522,9 @@ public class OllamaNativeTranslator {
         }
         this.timeoutMs = clampTimeout(timeoutMs);
         this.apiKey = apiKey == null ? "" : apiKey.trim();
+        // 回环地址（本机 Ollama）强制直连：游戏 JVM 带 useSystemProxies 时系统代理会劫持
+        // 127.0.0.1 并把请求变成 502/超时；外网 API 地址仍沿用默认，需要代理的玩家不受影响。
+        this.http = BundledRuntime.httpClientFor(this.baseUrl, Duration.ofSeconds(5));
     }
 
     public boolean apiMode() {
@@ -847,6 +880,7 @@ public class OllamaNativeTranslator {
                 ? BundledRuntime.modelName() : config.activeModel.trim();
         BundledRuntime.setActiveModel(localModel, false);
         return new OllamaNativeTranslator(BundledRuntime.baseUrl(), localModel,
-                config.timeoutMs, false, null, "openai", "off", config.localThinking);
+                config.timeoutMs, false, null, "openai", "off",
+                config.localThinking, config.localVisionThinking);
     }
 }

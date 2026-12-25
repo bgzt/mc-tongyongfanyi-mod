@@ -38,7 +38,7 @@ public final class ApiModels {
     public static final String DEEPSEEK_BASE = "https://api.deepseek.com";
     public static final String DEEPSEEK_MODEL = "deepseek-chat";
     public static final String MIMO_BASE = "https://api.xiaomimimo.com/v1";
-    public static final String MIMO_MODEL = "mimo-v2.5";
+    public static final String MIMO_MODEL = "mimo-v2.6-flash";
     public static final String ANTHROPIC_BASE = "https://api.anthropic.com";
     public static final String ANTHROPIC_MODEL = "claude-sonnet-4-5";
     /** Anthropic 必须带版本头，否则一律 400 */

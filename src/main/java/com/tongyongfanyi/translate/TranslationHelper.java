@@ -30,6 +30,12 @@ public final class TranslationHelper {
      * 所以这里放宽成 {@code § + 任意字母数字}。
      */
     private static final Pattern SECTION = Pattern.compile("\\u00a7[0-9A-Za-z]");
+    /**
+     * 私用区字形（Hypixel 用它画图标，如 {@code \ue067} 传送点符号）：不是文字，送模型前替换成空格。
+     * 带着它送翻时模型会把后半截吞掉（实测 {@code A merchant in the \ue067 戈勒姆锻造厂 village sells one.}
+     * 里的 village 直接消失），译文也更不通顺。
+     */
+    private static final Pattern PRIVATE_USE = Pattern.compile("[\\uE000-\\uF8FF]+");
     /** 网址/IP 不翻译，避免界面上的链接被翻译破坏 */
     private static final Pattern URL = Pattern.compile(
             "(?i)(https?://|www\\.|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[\\w-]+\\.)+(?:net|com|org|io|gg|tv|me|co|dev|cn)\\b)");
@@ -474,7 +480,7 @@ public final class TranslationHelper {
                 || manager.isShowingOriginal()) {
             return component;
         }
-        return translateLine(manager, component, true, false, TranslationManager.CAT_HUD);
+        return translateLine(manager, component, true, false, TranslationManager.CAT_SIGN);
     }
 
     /**
@@ -1068,6 +1074,9 @@ public final class TranslationHelper {
                     }
                 }
                 String clean = SECTION.matcher(run.text()).replaceAll("");
+                if (PRIVATE_USE.matcher(clean).find()) {
+                    clean = PRIVATE_USE.matcher(clean).replaceAll(" ");
+                }
                 segs.add(new Seg(style, runStyle, legacy.codes(), clean, 0, null, -1));
             }
             return Optional.empty();

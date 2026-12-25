@@ -276,9 +276,15 @@ public class SettingsScreen extends BaseSettingsScreen implements HotkeyAwareScr
                 || dirty.contains("translateBackend") || dirty.contains("apiProvider")
                 || dirty.contains("apiProtocol") || dirty.contains("apiBaseUrl")
                 || dirty.contains("apiModel") || dirty.contains("apiReasoning")
-                || dirty.contains("localThinking");
+                || dirty.contains("localThinking") || dirty.contains("localVisionThinking");
         if (needReload && translationManager != null) {
             applyLanguageChange();
+        }
+        if (dirty.contains("modelPack") && translationManager != null) {
+            // 换了模型包：翻译器里绑定的模型名必须跟着换，否则请求仍发往旧模型
+            com.tongyongfanyi.local.ModelPacks.init(config);
+            BundledRuntime.invalidateModelProps();
+            translationManager.reload();
         }
         if ((dirty.contains("translationThreads") || dirty.contains("apiThreads")
                 || dirty.contains("translateBackend")) && translationManager != null) {
@@ -334,6 +340,7 @@ public class SettingsScreen extends BaseSettingsScreen implements HotkeyAwareScr
             case "translationThreads" -> config.translationThreads = draft.translationThreads;
             case "localCpuThreads" -> config.localCpuThreads = draft.localCpuThreads;
             case "localThinking" -> config.localThinking = draft.localThinking;
+            case "localVisionThinking" -> config.localVisionThinking = draft.localVisionThinking;
             case "idleReleaseMinutes" -> config.idleReleaseMinutes = draft.idleReleaseMinutes;
             case "localNumCtx" -> config.localNumCtx = draft.localNumCtx;
             // API 字段由 BackendScreen 共享草稿，这里只写回、动作在 needReload 里统一处理

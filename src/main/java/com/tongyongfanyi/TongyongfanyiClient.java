@@ -134,6 +134,8 @@ public class TongyongfanyiClient implements ClientModInitializer {
                             // 必须把新配置交给翻译管理器，否则它会一直用旧实例，
                             // 表现为「提示已重载、但翻译行为不变」，设置界面也改不动。
                             translationManager.setConfig(config);
+                            com.tongyongfanyi.local.ModelPacks.init(config);
+                            com.tongyongfanyi.local.BundledRuntime.invalidateModelProps();
                             translationManager.reload();
                             feedback(ctx.getSource(), "配置已重载");
                             return 1;
@@ -854,9 +856,10 @@ public class TongyongfanyiClient implements ClientModInitializer {
     /**
      * 物品问答键：读鼠标悬停气泡里的<翻译前英文原文>，打开 Wiki 面板直接查询该物品。
      *
-     * <p>用 {@link com.tongyongfanyi.translate.HoverTextTracker#pickGroup} 拿的是反查回的原文
-     * （不是屏幕上的中文），且鼠标放在物品槽上时会把整个 tooltip 都收进来。
-     * 不在这里解析物品名/去附魔前缀——原样交给模型，让它自己从 Wiki 提炼搜索词。
+     * <p>用 {@link com.tongyongfanyi.translate.HoverTextTracker#pickItemTooltip} 拿整块 tooltip
+     * 原文（第一行是物品名）。不能用 pickGroup：它鼠标压在文字上只返回那一行，tooltip 在鼠标
+     * 上方时还会把上半段裁掉，物品名丢失后小模型只拿说明里的地名当搜索词，搜出来是别的条目。
+     * 不在这里解析物品名/去附魔前缀——原样交给模型，但会把第一行作为「物品名」标出来。
      */
     private static void pollItemQaKey(Minecraft client) {
         KeyMapping key = itemQaKey;
@@ -883,21 +886,24 @@ public class TongyongfanyiClient implements ClientModInitializer {
         }
         double[] pos = mouseGuiPos(client);
         java.util.List<String> lines = pos == null ? java.util.List.of()
-                : com.tongyongfanyi.translate.HoverTextTracker.pickGroup(pos[0], pos[1]);
+                : com.tongyongfanyi.translate.HoverTextTracker.pickItemTooltip(pos[0], pos[1]);
         if (lines == null || lines.isEmpty()) {
             chatFeedback(client, com.tongyongfanyi.config.I18n.t("wikiqa.item.none"));
             return;
         }
-        // 拼接 tooltip 原文（第一行通常是物品名），去掉重复，交给模型自己判断
+        // 拼接 tooltip 原文（第一行是物品名），去掉重复；物品名单独标出来给模型和检索用
         LinkedHashSet<String> uniq = new LinkedHashSet<>(lines);
         String itemInfo = String.join("\n", uniq);
+        String itemName = lines.get(0) == null ? "" : lines.get(0).trim();
+        LOGGER.info("物品问答：取到 {} 行（物品名：{}）：{}", uniq.size(), itemName,
+                itemInfo.replace('\n', '|'));
         com.tongyongfanyi.config.WikiQaScreen screen =
                 com.tongyongfanyi.config.WikiQaScreen.active();
         if (screen == null) {
             screen = new com.tongyongfanyi.config.WikiQaScreen(null, mod.translationManager, mod.config);
         }
         com.tongyongfanyi.config.WikiQaScreen.setActive(screen);
-        screen.itemQueryOnOpen(itemInfo);
+        screen.itemQueryOnOpen(itemName, itemInfo);
         if (client.gui.screen() == null) {
             client.setScreenAndShow(screen);
         } else {
