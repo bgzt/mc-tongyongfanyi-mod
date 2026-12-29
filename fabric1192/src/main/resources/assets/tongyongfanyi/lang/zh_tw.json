@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "已貼上到輸入框",
   "wikiqa.ctx.selected": "已全選對話，右鍵→複製",
   "wikiqa.ctx.selection": "選中文字",
-  "wikiqa.ctx.all": "全部對話"
+  "wikiqa.ctx.all": "全部對話",
+  "key.disabled": "§c通用翻譯已關閉，請到設定中開啟模組開關"
 }

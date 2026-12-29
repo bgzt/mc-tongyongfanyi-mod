@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "Collé dans le champ",
   "wikiqa.ctx.selected": "Tout sélectionné, clic droit pour copier",
   "wikiqa.ctx.selection": "sélection",
-  "wikiqa.ctx.all": "conversation entière"
+  "wikiqa.ctx.all": "conversation entière",
+  "key.disabled": "§cLa traduction est désactivée. Activez le mod dans les paramètres."
 }

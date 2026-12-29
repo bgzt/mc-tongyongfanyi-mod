@@ -476,6 +476,73 @@ public class TranslationManager {
     /** 磁盘缓存里「带 [N]/[#] 分段标记的聊天整句」这一类 key */
     private static final Pattern CHAT_BLOCK_KEY = Pattern.compile("\\[(?:\\d{1,2}|#)\\]");
 
+    /**
+     * 目标语言是中文时，译文里不该出现的其它文字系统。
+     *
+     * <p>实测 0.8B 在 {@code sourceLanguage=auto} 下遇到「ECTOR 委托完成！拜访国王以领取您的奖励！」
+     * 这种「英文残片 + 中文」的二次输入，会误判成日语并输出
+     * {@code エクト 依頼を完了！王様へ訪問して報酬を受け取ってください！}。
+     * 一旦写进缓存就永久命中，屏幕上出现中英日混杂。这里在判定和缓存读取两处硬拦。
+     */
+    private static final Pattern WRONG_SCRIPT_FOR_ZH = Pattern.compile(
+            "[\\u3040-\\u30FF\\uAC00-\\uD7AF\\u0400-\\u04FF\\u0600-\\u06FF]");
+
+    private boolean wrongScript(String translated) {
+        String target = config.effectiveTarget();
+        if (target == null || !target.toLowerCase(java.util.Locale.ROOT).startsWith("zh")
+                || translated == null || translated.isBlank()) {
+            return false;
+        }
+        return WRONG_SCRIPT_FOR_ZH.matcher(translated).find();
+    }
+
+    /**
+     * 0.8B 对排名句式的两类已知错译：
+     * <ul>
+     *   <li>{@code Global Ranking: #978,342} →「全球排名：第 978 名，342 名」
+     *       （千分位逗号被拆成两个名次）；</li>
+     *   <li>{@code top 6.32% of ... players} →「您是 ... 中的第 6.32% 名」
+     *       （百分比被当成名次）。</li>
+     * </ul>
+     * 这类错译数字个数与原文对不上，{@link #fillNumbers} 只能原样返回，
+     * 一旦写进缓存就永久固化；命中后判失败并剔除，由本地排名模板或重翻接手。
+     */
+    private static final Pattern BAD_PERCENT_RANK = Pattern.compile("第\\s*[\\d.]+%\\s*名");
+    private static final Pattern BAD_SPLIT_RANK = Pattern.compile("第\\s*[\\d,]+\\s*名[，,]\\s*\\d+");
+    /** 0.8B 把「You sold ... for 100 coins」（收款）译成「花了 100 金币」（付款） */
+    private static final Pattern BAD_SOLD_COST = Pattern.compile(
+            "你卖掉了.*花了\\s*[\\d,.]+\\s*(?:金币|硬币)");
+
+    private static boolean badSemanticTranslation(String translated) {
+        return translated != null
+                && (BAD_PERCENT_RANK.matcher(translated).find()
+                    || BAD_SPLIT_RANK.matcher(translated).find()
+                    || BAD_SOLD_COST.matcher(translated).find());
+    }
+
+    /**
+     * 原文整句命中词表，但缓存里还是旧错译：
+     * {@code Crafting Table → 制作桌子}、{@code Raw Chicken → 熟鸡肉}、
+     * {@code Acacia Log → 橡树日志}。词表改对之后，这种缓存不清掉就永远不会重翻。
+     */
+    private boolean glossaryCacheConflict(String source, String translated) {
+        if (source == null || translated == null || source.length() > 80
+                || !Glossary.appliesTo(config.effectiveTarget())) {
+            return false;
+        }
+        String expected = Glossary.exact(source);
+        if (expected == null || expected.equalsIgnoreCase(source)) {
+            return false;
+        }
+        // 全角/半角标点不算差异，否则「出现了！」会被词表「出现!」误删重翻
+        return !normalizePunct(translated).contains(normalizePunct(expected));
+    }
+
+    private static String normalizePunct(String s) {
+        return s.replace('！', '!').replace('。', '.').replace('，', ',')
+                .replace('：', ':').replace('；', ';').replace('（', '(').replace('）', ')');
+    }
+
     private void repairDiskCacheAsync() {
         Thread t = new Thread(() -> {
             try {
@@ -495,6 +562,21 @@ public class TranslationManager {
                     // 术语替换本身有命令保护，但 repair 里的悬空短词清理没有：
                     // 全量跑一遍可能把 /coopadd、链接里的 /a 之类删掉，索性整条跳过。
                     if (CACHE_PROTECTED_TOKEN.matcher(value).find()) {
+                        continue;
+                    }
+                    // 宝石术语串味 / 多词术语只翻一半的污染条目
+                    // （Aquamarine → 翡翠宝石、Stock Exchange → 库存 Exchange）：
+                    // 模型已把英文写成中文，postfix 再也没机会纠正，只能清掉重翻。
+                    String src = key.contains("|") ? key.substring(key.indexOf('|') + 1) : key;
+                    if (wrongScript(value)
+                            || badSemanticTranslation(value)
+                            || glossaryCacheConflict(src, value)
+                            || Glossary.glossaryConflict(src, value)
+                            || Glossary.halfTranslatedTerm(src, value)) {
+                        synchronized (diskCache) {
+                            diskCache.remove(key);
+                        }
+                        fixed++;
                         continue;
                     }
                     // 早期版本的「本地兜底」把只换了术语的半英文聊天整句写进了磁盘：
@@ -529,6 +611,43 @@ public class TranslationManager {
                 if (fixed > 0) {
                     markDiskCacheDirty();
                     LOGGER.info("启动自愈：修正/清理磁盘缓存里 {} 条中英混排的旧译文", fixed);
+                }
+                // 聊天缓存（3 天 TTL）同样会固化半中半英译文，例如 Liz 那句
+                // 「我们是 Diaz 的 好友…库存 Exchange perk」—— 命中即续期，
+                // 不清掉就一直是错的。这里按同一套术语一致性规则扫一遍。
+                List<String> chatKeys;
+                synchronized (chatCache) {
+                    chatKeys = List.copyOf(chatCache.keySet());
+                }
+                int chatFixed = 0;
+                for (String key : chatKeys) {
+                    ChatEntry e = chatCache.get(key);
+                    if (e == null || e.value == null || e.value.isBlank()) {
+                        continue;
+                    }
+                    String src = key.contains("|") ? key.substring(key.indexOf('|') + 1) : key;
+                    if (wrongScript(e.value)
+                            || badSemanticTranslation(e.value)
+                            || glossaryCacheConflict(src, e.value)
+                            || Glossary.glossaryConflict(src, e.value)
+                            || Glossary.halfTranslatedTerm(src, e.value)) {
+                        chatCache.remove(key);
+                        chatFixed++;
+                        continue;
+                    }
+                    // 悬空功能词（it / for / of / by）与新补术语就地修好并回写；
+                    // 聊天缓存命中即续期，不改的话「>>>点击这里 领取 it!<<<」会一直错下去。
+                    String repaired = Glossary.repair(e.value, Set.of(), glossaryExactOn());
+                    repaired = Glossary.stripBogusQuotes(src, repaired);
+                    if (repaired != null && !repaired.isBlank() && !repaired.equals(e.value)) {
+                        e.value = repaired;
+                        e.at = System.currentTimeMillis();
+                        chatFixed++;
+                    }
+                }
+                if (chatFixed > 0) {
+                    markChatCacheDirty();
+                    LOGGER.info("启动自愈：修正/清理聊天缓存里 {} 条术语串味/半英译文", chatFixed);
                 }
             } catch (Exception e) {
                 LOGGER.warn("缓存自愈失败: {}", e.toString());
@@ -658,6 +777,25 @@ public class TranslationManager {
                 saveDiskCache();
                 saveScheduled.set(false);
             }, 2, TimeUnit.SECONDS);
+        }
+    }
+
+    /** 剔除一条已确认污染的缓存（内存 + 对应的磁盘/聊天缓存） */
+    private void evictCache(String key, boolean fromChat) {
+        if (key == null) {
+            return;
+        }
+        memoryCache.remove(key);
+        if (fromChat) {
+            if (chatCache.remove(key) != null) {
+                markChatCacheDirty();
+            }
+        } else {
+            synchronized (diskCache) {
+                if (diskCache.remove(key) != null) {
+                    markDiskCacheDirty();
+                }
+            }
         }
     }
 
@@ -863,6 +1001,17 @@ public class TranslationManager {
         if (hasDanglingEnglish(clean)) {
             return null;
         }
+        // 宝石等固定术语串味（Aquamarine → 翡翠宝石 / Fine Amethyst Gemstone → 美玉宝石）
+        // 或多词术语只翻一半（Stock Exchange → 库存 Exchange）的旧缓存直接剔除，
+        // 让新版本带术语预替换重翻；否则 postfix 找不到英文可替换。
+        if (wrongScript(clean)
+                || badSemanticTranslation(clean)
+                || glossaryCacheConflict(text, clean)
+                || Glossary.glossaryConflict(text, clean)
+                || Glossary.halfTranslatedTerm(text, clean)) {
+            evictCache(key, fromChat);
+            return null;
+        }
         // 旧缓存里 Piercing I → 穿透 我 这类等级误译，读取时就修正，不用手动清缓存
         String fixed = fixRomanI(text, clean);
         // 旧版 fixRomanI 误伤：代词「我」被替换成了 I（「但I总是先打他」「知道I是谁」），
@@ -963,6 +1112,12 @@ public class TranslationManager {
 
     /** 连续数字（含千分位、小数、时间 6:20、比例 1,253/1,253）当作一个可变化片段 */
     private static final Pattern NUM_RUN = Pattern.compile("\\d[\\d,.:/]*");
+    /**
+     * 译文里的中文数字（三场 / 五秒 / 十次）：模型正确译出的数值不算丢失。
+     * 刻意不含「一、两」：中文里「一个 / 两个」常作不定冠词，
+     * 会把 "one out of 17" 被译成「获得一个」这类真丢数字误放行。
+     */
+    private static final Pattern CN_NUM = Pattern.compile("[〇零三四五六七八九十百千万亿]");
 
     private static String normalizeNumbers(String text) {
         return text == null ? "" : NUM_RUN.matcher(text).replaceAll("#");
@@ -1314,7 +1469,7 @@ public class TranslationManager {
             // into 也刻意移除：进厅公告「X slid into the lobby!」模型常只翻 lobby，
             // 输出「X slid into the 大厅!」。into/the 是冠/介词的原文残留，
             // 整句中文其实能读懂，不该因此判死、不写缓存、再进 30 分钟冷却。
-            "(?<![A-Za-z])(?:of|and|to|for|from|with|in|on|by)(?![A-Za-z])",
+            "(?<![A-Za-z])(?:of|and|to|for|from|with|in|on|at|by)(?![A-Za-z])",
             Pattern.CASE_INSENSITIVE);
 
     private static boolean hasDanglingEnglish(String s) {
@@ -2143,6 +2298,29 @@ public class TranslationManager {
         return out == null || out.isBlank() ? text : out;
     }
 
+    /**
+     * 判失败时的显示兜底：模型已经翻出大半、只因残留几个功能词或数字问题被判不写缓存时，
+     * 显示「修好的半译文」而不是几乎没翻的术语兜底原文，玩家不用一直对着整句英文。
+     * 仍不写缓存、照常计失败，模型恢复后还能整句重翻。
+     */
+    private String partialDisplay(String source, String modelResult) {
+        String fallback = localFallback(source);
+        if (modelResult == null || modelResult.isBlank() || modelResult.equals(source)
+                || !CJK.matcher(modelResult).find()) {
+            return fallback;
+        }
+        String partial = Glossary.repair(modelResult, Set.of(), glossaryExactOn());
+        partial = stripEllipsis(source, partial);
+        partial = collapseInnerSpaces(partial);
+        if (partial == null || partial.isBlank() || partial.equals(source) || wrongScript(partial)) {
+            return fallback;
+        }
+        int srcLeft = residualWordCount(source);
+        int outLeft = residualWordCount(partial);
+        int fbLeft = residualWordCount(fallback);
+        return outLeft < srcLeft && outLeft <= fbLeft ? partial : fallback;
+    }
+
     /** 只压掉正文中间的重复空格，保留首尾空白（居中 padding / 箭头装饰） */
     private static String collapseInnerSpaces(String s) {
         if (s == null) {
@@ -2223,8 +2401,11 @@ public class TranslationManager {
             return false;
         }
         String t = target.toLowerCase(java.util.Locale.ROOT);
-        boolean hasLatinWord = LATIN_WORD.matcher(text).find();
-        boolean hasHan = CJK.matcher(text).find();
+        // UUID / 长十六进制 ID 先剔掉：「档案 ID：d5389b7-…」里的 hex 字母会触发
+        // LATIN_WORD，被误判成「中英混排」送模型 5 次、最后进 30 分钟冷却名单。
+        String stripped = stripIds(text);
+        boolean hasLatinWord = LATIN_WORD.matcher(stripped).find();
+        boolean hasHan = CJK.matcher(stripped).find();
         boolean hasOtherScript = text.codePoints().anyMatch(cp ->
                 (cp >= 0x3040 && cp <= 0x30FF)        // 假名
                         || (cp >= 0xAC00 && cp <= 0xD7AF) // 谚文
@@ -2312,14 +2493,17 @@ public class TranslationManager {
         }
 
         // 短物品名 / 标题：词表能拼出完整中文就直接写缓存返回，不等模型。
-        // 聊天不在此列（玩家对话要走模型，且译文落在独立的聊天缓存里（带自动过期删除））。
-        if (!chat) {
-            String localFull = completeLocalTranslation(text);
-            if (localFull != null) {
-                store(key, localFull, false);
-                callback.onResult(localFull);
-                return;
+        // 聊天也走这一层：completeLocalTranslation 只接受「整句无残留英文实词」的
+        // 完整拼译（如 Fine Aquamarine Gemstone → 优质海蓝宝石宝石），玩家对话
+        // 拼不出来仍会交回模型，所以不会把正常聊天变成生硬机翻。
+        String localFull = completeLocalTranslation(text);
+        if (localFull != null) {
+            store(key, localFull, chat);
+            callback.onResult(localFull);
+            if (chat) {
+                notifyCacheUpdated();
             }
+            return;
         }
 
         // 模型正在后台重新加载（连续超时后的自愈流程）：这十来秒里发出去的请求
@@ -2433,8 +2617,13 @@ public class TranslationManager {
                     // （输出里还留着 to / in / of 这类词，被 residualTooHigh 判失败），
                     // 再用同样的中英混排重试 5 次也不会变好 —— 直接给模型完整英文，
                     // 它反而能整句翻出来。术语由译后的 postfix 兜底。
-                    boolean retryPlain = attemptNo >= 2;
-                    boolean shortName = englishWordCount(noUrls) <= 3 && noUrls.length() <= 30;
+                    // 高风险固定术语（Fine Amethyst Gemstone / Stock Exchange perk）不能走
+                    // 「短名跳过预替换」和「第 3 次起放弃预替换」两条口子：0.8B 自由发挥
+                    // 会把宝石全坍缩成「翡翠 / 美玉」，把 Stock Exchange 翻成「库存 Exchange」。
+                    boolean protectedTerm = Glossary.hasProtectedTerm(noUrls);
+                    boolean retryPlain = attemptNo >= 2 && !protectedTerm;
+                    boolean shortName = englishWordCount(noUrls) <= 3 && noUrls.length() <= 30
+                            && !protectedTerm;
                     Glossary.Pre pre = glossaryOn() && !shortName && !retryPlain
                             ? Glossary.preTranslate(noUrls) : Glossary.Pre.none(noUrls);
                     String preText = pre.text();
@@ -2448,6 +2637,18 @@ public class TranslationManager {
                         joined.append(callModel(chunk, attemptNo, singleWord && chunks.size() == 1));
                     }
                     result = joined.toString();
+                    // 0.8B 常把 of / for / by / it 这类功能词原样留在中文译文里，
+                    // 而 Glossary.repair 本来就会把它们删掉。过去先按未清理的 result
+                    // 判失败、不写缓存，玩家反而看到几乎没翻的英文原文（Bazaar 记录、
+                    // 「>>>点击这里 领取 it!<<<」都是这么来的）。先清再判。
+                    String forCheck = result;
+                    if (glossaryExactOn()) {
+                        forCheck = Glossary.postfix(forCheck, pre.skipKeys());
+                    }
+                    forCheck = Glossary.repair(forCheck, pre.skipKeys(), false);
+                    if (forCheck != null && !forCheck.equals(result)) {
+                        result = forCheck;
+                    }
                     // 判定必须在「还原术语之前」做：术语还原成中文后，
                     // 哪怕整句原样抄回来也会被误判成"已翻译"（You sold 硬石 x36 for 36 硬币 就是这样漏的）。
                     // 例外：整句全都是术语占位符（EPIC BELT → <t0> <t1>）时，模型照抄占位符，
@@ -2458,7 +2659,12 @@ public class TranslationManager {
                     // 有汉字不等于翻完：只翻一半、把 Year of the Witch! 照抄回来的
                     // 也要判失败，否则中英混排的半译文会永久写进缓存显示出来。
                     realTranslation = allPlaceholders
-                            || (!looksUntranslated(text, result) && !residualTooHigh(noUrls, result));
+                            || (!looksUntranslated(text, result)
+                                && !residualTooHigh(noUrls, result)
+                                && !wrongScript(result)
+                                && !badSemanticTranslation(result)
+                                && !Glossary.glossaryConflict(text, result)
+                                && !Glossary.halfTranslatedTerm(noUrls, result));
                     if (!realTranslation && text != null && text.indexOf('[') >= 0) {
                         // 聊天整句块（带 [N] 分段标记）被判定没翻完时留一条底：
                         // 这类行一旦被判失败就永远显示术语兜底，玩家看到的就是「没翻译」。
@@ -2484,7 +2690,10 @@ public class TranslationManager {
                             String recovered = restoreUrls(plain, urls);
                             boolean ok = !looksMangled(recovered)
                                     && !looksUntranslated(noUrls, recovered)
-                                    && !residualTooHigh(noUrls, recovered);
+                                    && !residualTooHigh(noUrls, recovered)
+                                    && !wrongScript(recovered)
+                                    && !badSemanticTranslation(recovered)
+                                    && !Glossary.glossaryConflict(text, recovered);
                             if (ok) {
                                 result = recovered;
                                 realTranslation = true;
@@ -2524,7 +2733,8 @@ public class TranslationManager {
                             int inLatin = latinCount(text);
                             int outLatin = latinCount(result);
                             realTranslation = !looksUntranslated(text, result)
-                                    && !(inLatin >= 4 && outLatin * 3 > inLatin);
+                                    && !(inLatin >= 4 && outLatin * 3 > inLatin)
+                                    && !Glossary.glossaryConflict(text, result);
                         }
                     }
                     // 0.8B 实测：带 [N] 标记送进去时它经常整句原样照抄（标记全在、但根本没译）。
@@ -2601,10 +2811,27 @@ public class TranslationManager {
             // 否则 [0]ELUSIVE GOBLIN SLAYER … / [304] 欢迎来到… 这类译文会被整条丢掉。
             String numSrc = text.replaceAll("\\[\\d+\\]", "");
             String numOut = result == null ? "" : result.replaceAll("\\[\\d+\\]", "");
+            // 模型把少量数字正确翻成中文数字（"The first 3 contests" → "第一天前三场比赛"）
+            // 不是丢数值：以前只认阿拉伯数字，把这种正确译文判失败、重试 5 次进冷却。
+            // 注意缓存键的数字归一化仍要求动态数值（金币/血量/计数）保留阿拉伯数字，
+            // 这里只放行「译文一个阿拉伯数字都没留、但用了中文数字」的情形。
+            // "operate 24/7" → "全天候运营" 是正确意译，不是丢数值；以前 5 次重试全判坏。
+            boolean idiom24x7 = numSrc.contains("24/7")
+                    && (numOut.contains("全天候") || numOut.contains("全天")
+                        || numOut.contains("24小时") || numOut.contains("24 小时"));
             if (realTranslation && result != null && !result.isBlank()
                     && countMatches(numSrc, NUM_RUN) > 0
-                    && countMatches(numOut, NUM_RUN) == 0) {
+                    && countMatches(numOut, NUM_RUN) == 0
+                    && !CN_NUM.matcher(numOut).find()
+                    && !idiom24x7) {
                 LOGGER.info("译文丢失数字，丢弃不缓存：{} -> {}", text, result);
+                realTranslation = false;
+            }
+
+            // 固定术语串味总闸：Aquamarine → 翡翠宝石 这类错译不能进缓存，
+            // 否则 postfix 找不到英文可替换，玩家会一直看到错的中文直到手动清缓存。
+            if (realTranslation && result != null && Glossary.glossaryConflict(text, result)) {
+                LOGGER.info("译文与固定术语冲突，丢弃不缓存：{} -> {}", text, result);
                 realTranslation = false;
             }
 
@@ -2646,7 +2873,7 @@ public class TranslationManager {
                 // worthRetry=false，典型是 "[VIP"、"1,253/1,253 Mana"、纯装饰碎片），
                 // 下一帧渲染又会重新提交，等于以每秒 10 个限速上限无限刷请求，
                 // 把聊天/计分板/物品提示全挤在队列里 —— 这才是"翻译很慢"的主因。
-                finalResult = localFallback(text);
+                finalResult = partialDisplay(text, result);
                 noteFailure(key, maxAttempts, text);
             }
 
@@ -2875,6 +3102,15 @@ public class TranslationManager {
     private static final Pattern LONE_LETTER = Pattern.compile("(?<![A-Za-z0-9])([A-Za-z])(?![A-Za-z0-9])");
     /** 下划线 ID 的「下划线 + 字母」，用来把 Real_corni 还原成 RealCorni 再判驼峰 */
     private static final Pattern UNDERSCORE_LETTER = Pattern.compile("_([A-Za-z])");
+    /**
+     * 字母与数字直接相连的 token（tobias49 / mini185BV / Victor_G4sm / 4x / 2h）。
+     * {@link #ENGLISH_WORD} 只认连续字母，会把 {@code tobias49} 劈成 {@code tobias}，
+     * 而 {@code tobias} 既没驼峰也没下划线，就被当成「没翻掉的英文实词」——
+     * 于是「[MVP++] tobias49 滑入了大厅！」这种明明翻对的进厅消息也会被判失败，
+     * 重试 5 次进 30 分钟冷却。整个 token 先剥掉再数残留词。
+     */
+    private static final Pattern ALNUM_TOKEN = Pattern.compile(
+            "[A-Za-z0-9_]*(?:[A-Za-z][0-9]|[0-9][A-Za-z])[A-Za-z0-9_]*");
 
     /**
      * 译文里还剩几个「本该翻掉的英文实词」。
@@ -2886,6 +3122,7 @@ public class TranslationManager {
             return 0;
         }
         String body = KEEP_ENGLISH.matcher(SECTION_CODE.matcher(value).replaceAll(" ")).replaceAll(" ");
+        body = ALNUM_TOKEN.matcher(body).replaceAll(" ");
         Matcher m = ENGLISH_WORD.matcher(body);
         int n = 0;
         while (m.find()) {
@@ -3186,6 +3423,7 @@ public class TranslationManager {
         }
         um.appendTail(merged);
         body = merged.toString();
+        body = ALNUM_TOKEN.matcher(body).replaceAll(" ");
         Matcher m = ENGLISH_WORD.matcher(body);
         LinkedHashSet<String> out = new LinkedHashSet<>();
         while (m.find()) {

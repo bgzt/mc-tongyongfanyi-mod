@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "Вставлено в поле",
   "wikiqa.ctx.selected": "Всё выделено, ПКМ для копирования",
   "wikiqa.ctx.selection": "выделенный текст",
-  "wikiqa.ctx.all": "весь диалог"
+  "wikiqa.ctx.all": "весь диалог",
+  "key.disabled": "§cПеревод отключён. Включите мод в настройках."
 }

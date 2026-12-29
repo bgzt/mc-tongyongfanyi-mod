@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "Pasted into input",
   "wikiqa.ctx.selected": "Selected all, right-click to copy",
   "wikiqa.ctx.selection": "selection",
-  "wikiqa.ctx.all": "all conversation"
+  "wikiqa.ctx.all": "all conversation",
+  "key.disabled": "§cTranslation is disabled. Enable the mod in Settings."
 }

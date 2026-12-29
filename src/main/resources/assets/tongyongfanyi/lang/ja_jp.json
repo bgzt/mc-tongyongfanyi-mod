@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "入力欄に貼り付けました",
   "wikiqa.ctx.selected": "すべて選択、右クリックでコピー",
   "wikiqa.ctx.selection": "選択文字",
-  "wikiqa.ctx.all": "会話全体"
+  "wikiqa.ctx.all": "会話全体",
+  "key.disabled": "§c翻訳が無効です。設定でMODを有効にしてください。"
 }

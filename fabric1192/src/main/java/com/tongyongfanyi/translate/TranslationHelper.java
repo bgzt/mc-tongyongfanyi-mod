@@ -1488,6 +1488,30 @@ public final class TranslationHelper {
      * 聊天正文是否值得送模型。比通用 {@link #shouldTranslate} 宽松：
      * 中文 NPC 名 / 术语还原后的中文不能让整行被跳过，只看还有没有英文可翻。
      */
+    /** 聊天里的 [0][1] 颜色分段标记，仅用于「该不该翻」的结构识别 */
+    private static final Pattern CHAT_SEG_MARK = Pattern.compile("\\[\\d{1,2}\\]");
+    /** 拍卖/交易历史：- 674x [MVP+] i8_garbage 15d ago / 个 (总计 30.4k) [VIP+] EndPainting */
+    private static final Pattern AUCTION_HISTORY_LINE = Pattern.compile(
+            "^(?:-\\s*[\\d,]+x\\s+(?:\\[(?:MVP\\+\\+?|VIP\\+?|YOUTUBE|ADMIN|MOD|GM|HELPER)\\]\\s*)?"
+                    + "[A-Za-z0-9_]{2,22}(?:\\s+\\d+\\s*(?:[dhmw]|天|小时|分钟|个月|周)(?:前| ago)?)?"
+                    + "|个\\s*\\(总计\\s*[\\d,.]+[kKmM]?\\)\\s*\\[(?:MVP\\+\\+?|VIP\\+?)\\]\\s*[A-Za-z0-9_]{2,22})$",
+            Pattern.CASE_INSENSITIVE);
+    /** 公会/排行榜：6. Wlnks [CROSS] - 4404 */
+    private static final Pattern GUILD_RANK_LINE = Pattern.compile(
+            "^\\d+\\.\\s+.{2,26}?\\s+\\[[^\\]]{2,14}\\]\\s*-\\s*[\\[\\]()\\d,.\\s]+$");
+    /** 单独一行玩家名/称号：-[MVP+] xxx、[VIP+] 结束绘画、客座：[MVP+] Prtl's (+3 合作) */
+    private static final Pattern RANKED_ALONE = Pattern.compile(
+            "^(?:-\\s*)?\\[(?:MVP\\+\\+?|VIP\\+?|YOUTUBE|ADMIN|MOD|GM|HELPER|OWNER)\\]\\s+[A-Za-z0-9_]{2,22}$");
+    private static final Pattern TRADE_PLAYER_LABEL = Pattern.compile(
+            "^(?:客座|卖家|买家|购买者|出售者)：\\[(?:MVP\\+\\+?|VIP\\+?)\\]\\s+[A-Za-z0-9_']+"
+                    + "(?:\\s*\\([^)]{1,24}\\))?");
+    /** 等级 + 名字 + 血条：[等级 55] Stridersurfer 20,000/20,000 */
+    private static final Pattern LEVEL_HEALTH_LINE = Pattern.compile(
+            "^\\[(?:等级\\s*\\d+|Lv\\.?\\d+)\\]\\s+.{2,30}?\\s+[\\d,./]+\\s*$");
+    /** 纯罗马数字进度：[0]LXI§79[1]LXII */
+    private static final Pattern ROMAN_PAIR = Pattern.compile(
+            "^\\[?[IVXLCDM]{2,6}\\]?[\\s§9]*\\[?[IVXLCDM]{2,6}\\]?$");
+
     private static boolean chatWorthTranslating(TranslationManager manager, String body) {
         // 智能翻译关掉：只要是英文就翻，玩家名、称号、时间、网址一律不再过滤
         if (!manager.config().smartTranslate) {
@@ -1495,6 +1519,29 @@ public final class TranslationHelper {
         }
         if (body == null || body.isBlank() || body.length() < Math.max(3, manager.config().minLength)) {
             return false;
+        }
+        // 这几类整行本来就没有可译语义，以前全被送进 0.8B：模型照抄或把
+        // EndPainting 翻成「结束绘画」、Norton_Novak 翻成「女性化」，然后判失败
+        // 重试 5 次进 30 分钟冷却，单这一批就占了 361 条失败中的绝大多数。
+        String flat = CHAT_SEG_MARK.matcher(SECTION.matcher(body).replaceAll("")).replaceAll("").trim();
+        if (AUCTION_HISTORY_LINE.matcher(flat).matches()
+                || GUILD_RANK_LINE.matcher(flat).matches()
+                || RANKED_ALONE.matcher(flat).matches()
+                || TRADE_PLAYER_LABEL.matcher(flat).matches()
+                || LEVEL_HEALTH_LINE.matcher(flat).matches()
+                || ROMAN_PAIR.matcher(flat).matches()) {
+            return false;
+        }
+        // 带颜色码/分段标记的玩家聊天（"[156] §a[VIP] Niko0110§f: no"）：
+        // 即使整行因为标记没被 speakerPrefixLength 切开，也要按说话人切出正文，
+        // 正文太短（no / bp / hm）就不送模型，免得模型复读 602 刷屏并进冷却。
+        String[] sp = splitSpeaker(flat);
+        if (sp != null) {
+            String spoken = sp[1].trim();
+            if (spoken.length() < Math.max(4, manager.config().minLength)
+                    || !hasForeignScript(spoken)) {
+                return false;
+            }
         }
         if (!hasForeignScript(body)) {
             return false;
@@ -1706,6 +1753,23 @@ public final class TranslationHelper {
         //
         // 现在渲染按 [N] 标记把译文切回各段，每段用的还是它自己原来的 Style
         // （点击/悬停事件都在 Style 里），整行一起翻不会丢任何可点区域。
+        // 带颜色码 / [N] 颜色分段标记的玩家聊天（"[50] §7bluuSnail§7: why do you…"）：
+        // plain 里的 § 码、频道号与称号有时会让 splitSpeaker 直接返回 null，
+        // 于是整个「频道号 + 玩家名 + 正文」被当一句话送模型，模型照抄或把名字
+        // 翻成片假名，判失败后重试 5 次进 30 分钟冷却。用拼接后的干净段文本再试一次，
+        // 能切出说话人就把前缀排除在整句块外，只翻正文。
+        if (prefixLen == 0 && manager.config().smartTranslate
+                && manager.config().keepSpeakerNames) {
+            StringBuilder joined = new StringBuilder(96);
+            for (Seg seg : segs) {
+                joined.append(seg.raw());
+            }
+            String[] fallback = splitSpeaker(joined.toString());
+            if (fallback != null) {
+                prefixLen = fallback[0].length();
+            }
+        }
+
         java.util.Map<Integer, Integer> blockEnds = new java.util.HashMap<>();
         int blockStart = 0;
         while (blockStart < segs.size() && prefixLen > 0 && segs.get(blockStart).start() < prefixLen) {
@@ -1857,6 +1921,15 @@ public final class TranslationHelper {
         price = Glossary.priceLine(t);
         if (price != null) {
             return price;
+        }
+        // SkyBlock 等级排名面板：Global Ranking: #978,342 / top 6.32% / completed 13%
+        String ranking = Glossary.rankingRow(t);
+        if (ranking != null) {
+            return ranking;
+        }
+        String sold = Glossary.soldForRow(t);
+        if (sold != null) {
+            return sold;
         }
         // 全大写的大写标签（UNCOMMON ORE）逐词拼，命中不了才继续往下查
         String composed = Glossary.composedLabel(t);
@@ -2448,6 +2521,11 @@ public final class TranslationHelper {
             int end = (int) Math.round((double) gap.length() * accRaw / total);
             end = Math.max(end, consumed);
             end = Math.min(end, gap.length());
+            // 按比例切分时别把英文单词从中间劈开（"Exchange" → 黄段 E + 白段 xchange）。
+            // 最后一段不吸附，负责吃掉剩余全部字符，保证译文一个字都不丢。
+            if (k < to) {
+                end = snapBoundary(gap, consumed, gap.length(), end);
+            }
             if (end > consumed) {
                 out.append(Component.literal(gap.substring(consumed, end))
                         .withStyle(boosted(segs.get(k).runStyle(), boost)));
@@ -2458,6 +2536,38 @@ public final class TranslationHelper {
             out.append(Component.literal(gap.substring(consumed))
                     .withStyle(boosted(segs.get(to).runStyle(), boost)));
         }
+    }
+
+    /** 字符类别：0=空白/标点，1=汉字，2=拉丁字母/数字 */
+    private static int wordClass(char c) {
+        if (c >= 0x4e00 && c <= 0x9fff) {
+            return 1;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            return 2;
+        }
+        return 0;
+    }
+
+    /** 切点落在词内时，向两侧最近的中英/标点边界吸附（最多 4 个字符） */
+    private static int snapBoundary(String s, int min, int max, int cut) {
+        if (cut <= min || cut >= max) {
+            return cut;
+        }
+        if (wordClass(s.charAt(cut - 1)) != wordClass(s.charAt(cut))) {
+            return cut;
+        }
+        for (int d = 1; d <= 4; d++) {
+            int p = cut - d;
+            if (p > min && wordClass(s.charAt(p - 1)) != wordClass(s.charAt(p))) {
+                return p;
+            }
+            p = cut + d;
+            if (p < max && wordClass(s.charAt(p - 1)) != wordClass(s.charAt(p))) {
+                return p;
+            }
+        }
+        return cut;
     }
 
     /**

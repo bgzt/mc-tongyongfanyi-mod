@@ -95,10 +95,7 @@ public final class Glossary {
         Map<String, String> user = new LinkedHashMap<>();
         if (Files.isRegularFile(path)) {
             try (Reader r = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-                Map<String, String> loaded = GSON.fromJson(r, MAP_TYPE);
-                if (loaded != null) {
-                    user.putAll(loaded);
-                }
+                user.putAll(readMapLenient(r));
             } catch (Exception ignored) {
                 // 用户表损坏时不覆盖它，本次干脆不学词
                 return 0;
@@ -551,18 +548,45 @@ public final class Glossary {
         return locations.contains(key);
     }
 
+    /**
+     * 流式读取词表，容忍重复键（后者覆盖前者）。
+     *
+     * <p>Gson 的 {@code Map} 反序列化在严格模式下遇到重复键会直接抛
+     * {@code JsonSyntaxException: duplicate key}，导致<b>整份内置词表加载失败</b>、
+     * 所有术语保护和固定译名全部失效（1.6.36 就吃过这个亏：6 个重复键让
+     * Acacia Log、Crafting Table、Raw Chicken 等几千条词表集体失灵）。
+     * 逐项 put 既规避该异常，也让词表维护时的手误不至于全盘崩掉。
+     */
     private static void loadInto(Map<String, String> target, Path file, String resource) {
         try (Reader reader = file != null
                 ? Files.newBufferedReader(file, StandardCharsets.UTF_8)
                 : new InputStreamReader(Glossary.class.getClassLoader().getResourceAsStream(resource),
                 StandardCharsets.UTF_8)) {
-            Map<String, String> loaded = GSON.fromJson(reader, MAP_TYPE);
-            if (loaded != null) {
-                target.putAll(loaded);
-            }
+            target.putAll(readMapLenient(reader));
         } catch (Exception e) {
             LOGGER.warn("读取术语表失败({}): {}", file != null ? file : resource, e.toString());
         }
+    }
+
+    private static Map<String, String> readMapLenient(Reader reader) throws java.io.IOException {
+        Map<String, String> out = new LinkedHashMap<>();
+        try (com.google.gson.stream.JsonReader jr = new com.google.gson.stream.JsonReader(reader)) {
+            jr.setLenient(true);
+            jr.beginObject();
+            while (jr.hasNext()) {
+                String k = jr.nextName();
+                if (jr.peek() == com.google.gson.stream.JsonToken.NULL) {
+                    jr.nextNull();
+                    continue;
+                }
+                String v = jr.nextString();
+                if (k != null && v != null) {
+                    out.put(k, v);
+                }
+            }
+            jr.endObject();
+        }
+        return out;
     }
 
     public static int size() {
@@ -618,6 +642,17 @@ public final class Glossary {
             String raw = exactMap.get(trimmed.toLowerCase(Locale.ROOT));
             if (raw != null) {
                 return raw;
+            }
+        }
+        // 「[Sacks]」「[DISMISS]」「[YES]」这类按钮/频道标签：剥掉一层方括号查整词，
+        // 命中后把方括号原样包回去。以前不剥括号，词表里明明有 sacks → 袋子，
+        // [Sacks] 却送进 0.8B 被翻成「[萨克斯]」，DISMISS 也一直留在屏幕上。
+        if (core.length() > 2 && core.charAt(0) == '[' && core.charAt(core.length() - 1) == ']'
+                && core.indexOf(']', 1) == core.length() - 1) {
+            String bracketHit = exactCore(core.substring(1, core.length() - 1));
+            if (bracketHit != null) {
+                String wrapped = "[" + bracketHit + "]";
+                return hasTail ? wrapped + tail.group(1).replace(':', '：') : wrapped;
             }
         }
         String hit = exactCore(core);
@@ -682,6 +717,42 @@ public final class Glossary {
             "This (\\S+) BungeeCord \\(([\\d.]+)\\) <- (\\S+) ([\\d.]+) server does not provide recipes to JEI\\."
                     + " JEI is showing default recipes from your client, which may be different on the server\\.");
 
+    /** [袋子] +1 物品. (Last 5s.) / [Sacks] +3 items, -1 items. (Last 8s.) */
+    private static final Pattern SACKS_LINE = Pattern.compile(
+            "\\[?(?:Sacks?|袋子)\\]?\\s*\\+([\\d,.]+)\\s*(?:items?|物品)\\s*"
+                    + "(?:,\\s*-([\\d,.]+)\\s*(?:items?|物品))?"
+                    + "\\s*\\.?\\s*\\(\\s*Last\\s+([\\d,.]+)s?\\.?\\s*\\)", Pattern.CASE_INSENSITIVE);
+    /** [集市] Your Buy Order / Sell Offer for 64x ... was filled! */
+    private static final Pattern ORDER_FILLED = Pattern.compile(
+            "Your\\s+(Buy Order|Sell Offer|购买订单|出售报价)\\s*for\\s*(\\S+)\\s+(.+?)\\s+was filled!",
+            Pattern.CASE_INSENSITIVE);
+    /** GOOD CATCH! / GOOD JUNK CATCH!（含 Skyblocker 半本地化的「GOOD 捕获!」） */
+    private static final Pattern GOOD_CATCH = Pattern.compile(
+            "GOOD\\s+(JUNK\\s+)?(?:CATCH|捕获)!\\s*(.*)", Pattern.CASE_INSENSITIVE);
+    /** You caught a/an/your first ... / You reeled in a ... */
+    private static final Pattern CAUGHT = Pattern.compile(
+            "You\\s+(caught\\s+(?:a|an|your first)|reeled in a)\\s+(.+?)[.!]?$",
+            Pattern.CASE_INSENSITIVE);
+    /** Loot Share You received Loot for assisting X! */
+    private static final Pattern LOOT_SHARE = Pattern.compile(
+            "Loot Share\\s+You received Loot for assisting\\s+(\\S+)[.!]?",
+            Pattern.CASE_INSENSITIVE);
+    /** NEW ATTRIBUTE DISCOVERED! */
+    private static final Pattern ATTR_DISCOVERED = Pattern.compile(
+            "NEW ATTRIBUTE DISCOVERED!\\s*(.*)", Pattern.CASE_INSENSITIVE);
+    /** You ran out of Basic Bait in your Bait Bag! [DISMISS] */
+    private static final Pattern BAIT_OUT = Pattern.compile(
+            "You ran out of (.+?) in your (.+?)!\\s*(?:\\[DISMISS\\])?",
+            Pattern.CASE_INSENSITIVE);
+    /** A Dumpster Diver has emerged from the Swamp! */
+    private static final Pattern EMERGED = Pattern.compile(
+            "A\\s+(.+?)\\s+has emerged from the\\s+(.+?)!", Pattern.CASE_INSENSITIVE);
+    /** WORMS! Your Can of Worms contained Basic Bait x16! */
+    private static final Pattern WORMS_CONTAIN = Pattern.compile(
+            "WORMS!\\s*Your\\s+(.+?)\\s*contained\\s*(.+?)!", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RECIPE_LOCKED = Pattern.compile(
+            "You haven't unlocked this recipe yet!", Pattern.CASE_INSENSITIVE);
+
     /**
      * 聊天里反复出现的固定提示，本地拼出整句中文。
      * 只认很特定的关键词，物品提示 / 计分板不会误命中；带 {@code [N]} 分段标记的
@@ -698,10 +769,58 @@ public final class Glossary {
                 SEG_MARK_CHAT.matcher(text).replaceAll("")).replaceAll("").trim();
         if (flat.indexOf("stash") < 0 && flat.indexOf("Carnival Tickets") < 0
                 && flat.indexOf("Tab list") < 0 && flat.indexOf("pick them up") < 0
-                && flat.indexOf("does not provide recipes to JEI") < 0) {
+                && flat.indexOf("does not provide recipes to JEI") < 0
+                && flat.indexOf("Sacks") < 0 && flat.indexOf("Last ") < 0
+                && flat.indexOf("Your ") < 0 && flat.indexOf("You ") < 0
+                && flat.indexOf("GOOD ") < 0 && flat.indexOf("was filled") < 0
+                && flat.indexOf("Loot Share") < 0 && flat.indexOf("ATTRIBUTE") < 0
+                && flat.indexOf("WORMS!") < 0 && flat.indexOf("emerged") < 0
+                && flat.indexOf("unlocked this recipe") < 0) {
             return null;
         }
         Matcher m;
+        // 钓鱼 / 集市 / 袋子这几批高频固定句：0.8B 会留英文骨架或改错数量，
+        // 本地模板直出，物品名交给 postfix 用术语表替换，不送模型。
+        if ((m = SACKS_LINE.matcher(flat)).find()) {
+            String minus = m.group(2) == null ? "" : "，-" + m.group(2) + " 物品";
+            return "[袋子] +" + m.group(1) + " 物品" + minus
+                    + "。（过去 " + m.group(3) + " 秒。）";
+        }
+        if ((m = ORDER_FILLED.matcher(flat)).find()) {
+            String kind = m.group(1).toLowerCase(Locale.ROOT).startsWith("buy") ? "购买订单" : "出售报价";
+            return "[集市] 你的" + kind + "（" + m.group(2) + "x "
+                    + postfix(m.group(3).trim()) + "）已成交！";
+        }
+        if ((m = GOOD_CATCH.matcher(flat)).find()) {
+            String head = m.group(1) != null ? "垃圾捕获！" : "捕获成功！";
+            String tailText = m.group(2).trim();
+            return tailText.isEmpty() ? head : head + " " + postfix(tailText);
+        }
+        if ((m = CAUGHT.matcher(flat)).find()) {
+            boolean first = m.group(1).toLowerCase(Locale.ROOT).contains("first");
+            return (first ? "你首次钓到了 " : "你钓到了 ") + postfix(m.group(2).trim()) + "！";
+        }
+        if ((m = LOOT_SHARE.matcher(flat)).find()) {
+            return "战利品共享：你因协助 " + m.group(1) + " 获得了战利品！";
+        }
+        if ((m = ATTR_DISCOVERED.matcher(flat)).find()) {
+            String rest = m.group(1).trim();
+            return rest.isEmpty() ? "发现新属性！" : "发现新属性！" + postfix(rest);
+        }
+        if ((m = BAIT_OUT.matcher(flat)).find()) {
+            return "你的" + postfix(m.group(2).trim()) + "里的" + postfix(m.group(1).trim())
+                    + "用完了！[关闭]";
+        }
+        if ((m = EMERGED.matcher(flat)).find()) {
+            return "一只 " + postfix(m.group(1).trim()) + " 从 " + postfix(m.group(2).trim()) + " 出现了！";
+        }
+        if ((m = WORMS_CONTAIN.matcher(flat)).find()) {
+            return "蠕虫！你的 " + postfix(m.group(1).trim()) + " 装了 "
+                    + postfix(m.group(2).trim()) + "！";
+        }
+        if (RECIPE_LOCKED.matcher(flat).find()) {
+            return "你还没有解锁这个配方！";
+        }
         if ((m = STASH_HAVE.matcher(flat)).find()) {
             return "你有 " + m.group(1) + " 个材料存放在仓库！";
         }
@@ -770,6 +889,100 @@ public final class Glossary {
     }
 
     /**
+     * SkyBlock 等级排名面板的三类固定句式，本地拼出，不送模型。
+     *
+     * <p>0.8B 老缓存把 {@code Global Ranking: #978,342} 翻成「第 978 名，342 名」
+     * （千分位逗号拆成两个名次），把 {@code You are in the top 6.32% of 15,487,197
+     * Classic players!} 翻成「您是 15,487,197 经典玩家中的第 6.32% 名」。
+     * 缓存键又把数字归一化成 #，错译就此永久固化。这类「标签 + 编号/百分比」行
+     * 格式固定，本地按术语表拼最稳，既不拆数字也不用等模型。
+     */
+    private static final Pattern RANK_ROW = Pattern.compile(
+            "^(.+?)\\s*[:：]\\s*#\\s*([\\d,]+)\\s*$");
+    private static final Pattern TOP_PERCENT_ROW = Pattern.compile(
+            "^You are in the top ([\\d.]+%) of ([\\d,]+) (.+?) players!?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern COMPLETED_TOTAL_ROW = Pattern.compile(
+            "^You have completed ([\\d.]+%) of the total$",
+            Pattern.CASE_INSENSITIVE);
+    // 面板会把最后一句折成两行：You are in the top 6.32% of / 15,487,197 Classic players!
+    private static final Pattern TOP_PERCENT_HEAD = Pattern.compile(
+            "^You are in the top ([\\d.]+%) of$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PLAYERS_TAIL = Pattern.compile(
+            "^([\\d,]+)\\s+(.+?)\\s+players!?$", Pattern.CASE_INSENSITIVE);
+
+    public static String rankingRow(String text) {
+        if (text == null) {
+            return null;
+        }
+        String t = text.trim();
+        if (t.length() < 8 || t.length() > 120) {
+            return null;
+        }
+        Matcher m = RANK_ROW.matcher(t);
+        if (m.matches()) {
+            String label = exact(m.group(1));
+            return label == null ? null : label + "：#" + m.group(2);
+        }
+        m = TOP_PERCENT_ROW.matcher(t);
+        if (m.matches()) {
+            String who = exact(m.group(3));
+            return who == null ? null
+                    : "您在 " + m.group(2) + " 位" + who + "玩家中位列前 " + m.group(1) + "！";
+        }
+        m = COMPLETED_TOTAL_ROW.matcher(t);
+        if (m.matches()) {
+            return "您已完成 " + m.group(1) + " 的全部";
+        }
+        m = TOP_PERCENT_HEAD.matcher(t);
+        if (m.matches()) {
+            return "您在前 " + m.group(1) + " 之列，共";
+        }
+        m = PLAYERS_TAIL.matcher(t);
+        if (m.matches()) {
+            String who = exact(m.group(2));
+            return who == null ? null
+                    : m.group(1) + " 位" + who + "玩家！";
+        }
+        return null;
+    }
+
+    /**
+     * 卖宠物给 George 的报价消息：{@code You sold your [Lvl 1] Armadillo to George
+     * for 100 Coins!} → {@code 你把 [等级 1] 阿马迪洛 卖给了 乔治，获得 100 金币！}。
+     *
+     * <p>0.8B 把这里的 for 当成「花钱」，翻成「花了 100 金币」，把收款说成付款，
+     * 语义完全反了；同时把 [Lvl 1]、[Armadillo] 原样留在中文里。
+     * 宠物名在术语表里命中时本地直出，既不会颠倒语义也不会留英文。
+     */
+    private static final Pattern SOLD_FOR_ROW = Pattern.compile(
+            "^You sold your (?:\\[Lvl\\s*(\\d+)\\]\\s*)?(.+?) to (.+?) for ([\\d,.]+)\\s*(?:[Cc]oins?|硬币)\\s*!?$");
+
+    public static String soldForRow(String text) {
+        if (text == null) {
+            return null;
+        }
+        String t = text.trim();
+        if (t.length() < 16 || t.length() > 140) {
+            return null;
+        }
+        Matcher m = SOLD_FOR_ROW.matcher(t);
+        if (!m.matches()) {
+            return null;
+        }
+        String pet = exact(m.group(2));
+        if (pet == null) {
+            return null;
+        }
+        String level = m.group(1) == null ? "" : "[等级 " + m.group(1) + "] ";
+        String buyer = exact(m.group(3));
+        if (buyer == null) {
+            buyer = m.group(3);   // 玩家 ID 保留原文
+        }
+        return "你把 " + level + pet + " 卖给了 " + buyer + "，获得 " + m.group(4) + " 金币！";
+    }
+
+    /**
      * 整行由术语表里的词拼成的大写标签：{@code UNCOMMON ORE} → {@code 罕见矿石}。
      *
      * <p>Hypixel 的物品分类行（品质 + 类别）是全大写、2~4 个词，而且每个词都在术语表里
@@ -813,6 +1026,15 @@ public final class Glossary {
         String hit = exactMap.get(core.toLowerCase(Locale.ROOT));
         if (hit != null) {
             return hit;
+        }
+        // 复数回退：Acacia Logs → acacia log → 金合欢原木，
+        // Enchanted Acacia Logs → enchanted acacia log → 附魔金合欢原木。
+        // 词表主键按单数登记，复数在整句查表/兜底路径上无需逐条重复。
+        if (core.length() > 3 && core.charAt(core.length() - 1) == 's') {
+            hit = exactMap.get(core.substring(0, core.length() - 1).toLowerCase(Locale.ROOT));
+            if (hit != null) {
+                return hit;
+            }
         }
         // 「Fortune III」「Growth V」「Experience III」：附魔名 + 等级。
         // 不在表里就交给模型的话，会翻成「命运III」「体验 III」这种。
@@ -1143,7 +1365,7 @@ public final class Glossary {
 
     /** 中文译文里夹着的孤立英文功能词：{@code 右键点击 to 打开袋子} */
     private static final Pattern DANGLING_WORD = Pattern.compile(
-            "(?<![A-Za-z])(?:of|the|into|and|to|for|from|with|in|on|by)(?![A-Za-z])",
+            "(?<![A-Za-z])(?:of|the|into|and|to|for|from|with|in|on|at|by)(?![A-Za-z])",
             Pattern.CASE_INSENSITIVE);
     /**
      * 单独残留的小写冠词：{@code Craft a Talisman of Coins → 合成 a 金钱护符}。
@@ -1171,7 +1393,7 @@ public final class Glossary {
      * 免得把该有的字删掉。这层只是译后兜底，顺便让旧的半翻缓存自愈。
      */
     private static final Pattern DANGLING_FUNC = Pattern.compile(
-            "(?<![A-Za-z])(?:you|your|go|up|out|this|that|these|those"
+            "(?<![A-Za-z])(?:you|your|it|go|up|out|this|that|these|those"
                     + "|we|they|he|she|has|have|had|do|does|did"
                     + "|is|are|was|were|been|will|would|can|could)(?![A-Za-z])");
     private static final Pattern HAN_HERE = Pattern.compile("[\\u4e00-\\u9fa5]");
@@ -1483,6 +1705,158 @@ public final class Glossary {
         }
         sb.append(translated, cursor, len);
         return sb.toString();
+    }
+
+    /**
+     * 高混淆宝石名：英文 → 固定中文（与内置 glossary.json 保持一致）。
+     *
+     * <p>0.8B 小模型会把 Aquamarine / Amethyst / Sapphire 全部坍缩成「翡翠 / 美玉」，
+     * 而一旦译成中文，{@link #postfix} 就再也找不到英文可替换，错译会直接固化进缓存。
+     * 所以对这批词额外做「术语一致性校验」：译文必须出现原文宝石的固定中文名，
+     * 且不得串味出现别的宝石名。
+     */
+    private static final Map<String, String> GEM_TERMS = Map.ofEntries(
+            Map.entry("aquamarine", "海蓝宝石"),
+            Map.entry("amethyst", "紫水晶"),
+            Map.entry("sapphire", "蓝宝石"),
+            Map.entry("ruby", "红宝石"),
+            Map.entry("jade", "翡翠"),
+            Map.entry("emerald", "绿宝石"),
+            Map.entry("amber", "琥珀"),
+            Map.entry("topaz", "黄玉"),
+            Map.entry("peridot", "橄榄石"),
+            Map.entry("opal", "蛋白石"),
+            Map.entry("onyx", "玛瑙"),
+            Map.entry("citrine", "黄水晶"),
+            Map.entry("jasper", "碧玉"));
+
+    /** 除宝石外，小模型最容易「只翻一半」的固定短语 */
+    private static final Set<String> PROTECTED_PHRASES = Set.of(
+            "stock exchange", "stonk exchange", "trade center", "auction house", "community center");
+
+    /**
+     * 原文是否出现高风险固定术语（宝石 / 高频多词短语）。
+     * 用于短名预替换和重试时放弃预替换的例外，见 TranslationManager。
+     */
+    public static boolean hasProtectedTerm(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String low = text.toLowerCase(Locale.ROOT);
+        for (String gem : GEM_TERMS.keySet()) {
+            if (containsWholeWord(low, gem)) {
+                return true;
+            }
+        }
+        for (String phrase : PROTECTED_PHRASES) {
+            if (containsWholeWord(low, phrase)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 译文是否把宝石名译串了：原文有 Aquamarine 却译成「翡翠宝石 / 美玉宝石」。
+     *
+     * <p>判定分两步：①原文出现的每个宝石，译文必须含它的固定中文名；
+     * ②把已正确译出的中文名从译文里扣掉后，不得再出现其他宝石的中文名
+     * （先扣再查，避免「海蓝宝石」里包含「蓝宝石」造成误判）。
+     */
+    public static boolean glossaryConflict(String source, String translated) {
+        if (source == null || translated == null || source.isBlank() || translated.isBlank()) {
+            return false;
+        }
+        String low = source.toLowerCase(Locale.ROOT);
+        String rest = translated;
+        boolean any = false;
+        for (Map.Entry<String, String> e : GEM_TERMS.entrySet()) {
+            if (!containsWholeWord(low, e.getKey())) {
+                continue;
+            }
+            any = true;
+            String cn = entries.get(e.getKey());
+            if (cn == null || !hasHan(cn)) {
+                cn = e.getValue();
+            }
+            if (!translated.contains(cn)) {
+                return true;
+            }
+            rest = rest.replace(cn, "");
+        }
+        if (!any) {
+            return false;
+        }
+        for (Map.Entry<String, String> e : GEM_TERMS.entrySet()) {
+            String cn = entries.getOrDefault(e.getKey(), e.getValue());
+            if (hasHan(cn) && rest.contains(cn)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 旧缓存里「多词术语只翻了一半」的污染：原文含 {@code Stock Exchange}，
+     * 译文却成了 {@code 库存 Exchange}（固定译名没出现，术语里的英文词被照抄）。
+     *
+     * <p>这类半中半英译文一旦写进缓存，渲染层按颜色段/字符比例回填时还会把
+     * 中文词劈开，屏幕上出现 {@code 库存 E 交换 P} 这种字母与汉字交错的乱码。
+     * 命中后直接剔除缓存重翻，而不是在渲染层打补丁。
+     */
+    public static boolean halfTranslatedTerm(String source, String translated) {
+        if (source == null || translated == null || !hasHan(translated)) {
+            return false;
+        }
+        String low = source.toLowerCase(Locale.ROOT);
+        String outLow = translated.toLowerCase(Locale.ROOT);
+        Matcher m = pattern.matcher(low);
+        while (m.find()) {
+            String key = m.group().toLowerCase(Locale.ROOT);
+            if (key.indexOf(' ') < 0) {
+                continue;
+            }
+            String cn = entries.get(key);
+            if (cn == null || !hasHan(cn) || translated.contains(cn)) {
+                continue;
+            }
+            for (String part : key.split(" ")) {
+                if (part.length() >= 3 && containsWholeWord(outLow, part)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsWholeWord(String low, String word) {
+        int from = 0;
+        while (true) {
+            int at = low.indexOf(word, from);
+            if (at < 0) {
+                return false;
+            }
+            int end = at + word.length();
+            boolean left = at == 0 || !Character.isLetterOrDigit(low.charAt(at - 1));
+            boolean right = end >= low.length() || !Character.isLetterOrDigit(low.charAt(end));
+            if (left && right) {
+                return true;
+            }
+            from = at + 1;
+        }
+    }
+
+    private static boolean hasHan(String s) {
+        if (s == null) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x4e00 && c <= 0x9fff) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 目标语言是否中文：只有中文才值得做 postfix */

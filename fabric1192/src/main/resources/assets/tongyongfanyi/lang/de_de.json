@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "In Eingabefeld eingefügt",
   "wikiqa.ctx.selected": "Alles ausgewählt, Rechtsklick zum Kopieren",
   "wikiqa.ctx.selection": "Auswahl",
-  "wikiqa.ctx.all": "ganzes Gespräch"
+  "wikiqa.ctx.all": "ganzes Gespräch",
+  "key.disabled": "§cÜbersetzung ist deaktiviert. Bitte im Menü aktivieren."
 }

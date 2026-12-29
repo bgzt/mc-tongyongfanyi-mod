@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "입력란에 붙여넣음",
   "wikiqa.ctx.selected": "전체 선택, 우클릭으로 복사",
   "wikiqa.ctx.selection": "선택한 텍스트",
-  "wikiqa.ctx.all": "전체 대화"
+  "wikiqa.ctx.all": "전체 대화",
+  "key.disabled": "§c번역이 꺼져 있습니다. 설정에서 모드를 켜주세요."
 }

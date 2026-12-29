@@ -799,8 +799,10 @@ public class OllamaNativeTranslator {
         if (source != null) {
             sb.append("从").append(source);
         } else {
-            // 源语言不确定（拉丁字母，或中文里夹英文）：让模型自己判断
-            sb.append("里的外文");
+            // 源语言 auto：0.8B 遇到「英文残片 + 中文」的二次输入时，会把整句误判成
+            // 日语并输出「エクト 依頼を完了！…」这种假名。这里明确要翻的是英文/外文，
+            // 且输出只能是目标语言，不能因为输入里已有汉字就切换到日语。
+            sb.append("里的英文/外文");
         }
         sb.append("翻译成").append(target).append("，只输出译文。\n");
 
@@ -818,7 +820,8 @@ public class OllamaNativeTranslator {
                     // 实测（tyfy-hymt2:1.8b）：加这句前 → 「Recipe 书」，
                     // 加这句后 → 「食谱书」，「Gold 锭」→「金锭」，「附魔 Book」→「附魔书」。
                     .append("输入里同时有中文和英文时，英文部分也必须全部译成").append(target)
-                    .append("，不得照抄英文。");
+                    .append("，不得照抄英文；")
+                    .append("输出只能是").append(target).append("，禁止出现日语假名/片假名等其它文字。");
             if (strict) {
                 sb.append("必须给出").append(target).append("译文，绝对不能照抄原文。");
             }
@@ -857,7 +860,19 @@ public class OllamaNativeTranslator {
                 // 属性/货币前面的 +3、+2%、+50% 是数值不是数量：模型看到「+3 Snapping Turtle」
                 // 会翻成「3 个蛇形爬行者」，把「个」错误地挂到后一个词上。
                 .append("属性或货币前面的 +3、+2%、+50% 是数值，照写「+3」不要加「个」等量词；")
-                .append("编号标记按它在句中的位置自然嵌入，不要因为它打乱语序。");
+                .append("编号标记按它在句中的位置自然嵌入，不要因为它打乱语序。")
+                // 集市记录是日志里半译文最大的来源：0.8B 把 Created 翻成「取消」、
+                // 把 of/for/by/it 照抄进中文，结果被残留判定打回、聊天栏一直显示英文。
+                .append("集市/拍卖记录里的 Created Buy Order、Created Sell Offer、Cancelled、Claimed 是动作，"
+                        + "必须分别译出「创建购买订单」「创建出售报价」「取消」「领取」，不能把 Created 译成「取消」；")
+                .append("of / for / at / by / it / your 这类功能词和代词不要照抄，按中文语序重组或省略；")
+                .append("排名编号 #978,342 里的 # 和千分位逗号必须原样保留，不能拆成两个名次；"
+                        + "「top 6.32% of 15,487,197 players」是「在这些玩家中排名前 6.32%」，"
+                        + "绝不能译成「第 6.32% 名」；")
+                .append("「You sold ... for N coins」是卖掉物品「获得 N 金币」，"
+                        + "for 表售价，绝不能译成「花了 N 金币」「支付 N 金币」；")
+                .append("输出文字必须是").append(target)
+                .append("，绝对禁止出现日语假名/片假名、韩文、俄文等其它文字；");
         if (strict) {
             sb.append("必须给出").append(target)
                     .append("译文，绝对不能照抄原文，也不能沿用英文词序。");

@@ -352,5 +352,6 @@
   "wikiqa.ctx.pasted": "Pegado en el campo",
   "wikiqa.ctx.selected": "Todo seleccionado, clic derecho para copiar",
   "wikiqa.ctx.selection": "selección",
-  "wikiqa.ctx.all": "conversación completa"
+  "wikiqa.ctx.all": "conversación completa",
+  "key.disabled": "§cLa traducción está desactivada. Actívala en los ajustes."
 }

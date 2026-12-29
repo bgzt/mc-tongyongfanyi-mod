@@ -209,6 +209,10 @@ public class TongyongfanyiClient implements ClientModInitializer {
                         }))
                         .then(literal("rescan").executes(ctx -> {
                             // 和「重译残留英文」按键走同一套扫描，方便不想改键的玩家
+                            if (!config.enabled) {
+                                feedback(ctx.getSource(), I18n.t("key.disabled"));
+                                return 1;
+                            }
                             int n = translationManager.rescanResidualEnglish();
                             feedback(ctx.getSource(), n < 0
                                     ? "§c模型正在重新加载，稍后再执行 /tyfy rescan"
@@ -217,6 +221,10 @@ public class TongyongfanyiClient implements ClientModInitializer {
                         }))
                         .then(literal("hover").executes(ctx -> {
                             // 诊断用：按下重译键到底会扫到哪几句，方便确认「为什么说没有英文」
+                            if (!config.enabled) {
+                                feedback(ctx.getSource(), I18n.t("key.disabled"));
+                                return 1;
+                            }
                             double[] pos = mouseGuiPos(Minecraft.getInstance());
                             List<String> group = pos == null ? List.of()
                                     : HoverTextTracker.pickResidualGroup(pos[0], pos[1]);
@@ -232,6 +240,10 @@ public class TongyongfanyiClient implements ClientModInitializer {
                         }))
                         .then(literal("force").executes(ctx -> {
                             // 按键之外的备用入口，也方便确认鼠标实际选中了哪几行
+                            if (!config.enabled) {
+                                feedback(ctx.getSource(), I18n.t("key.disabled"));
+                                return 1;
+                            }
                             Minecraft mc = Minecraft.getInstance();
                             double[] pos = mouseGuiPos(mc);
                             List<String> group = pos == null ? List.of()
@@ -635,10 +647,25 @@ public class TongyongfanyiClient implements ClientModInitializer {
         return false;
     }
 
+    /**
+     * 翻译类快捷键/命令的统一前置检查。
+     * 总开关关着时模型进程已经停掉，不可能真的翻译；以前直接往下跑，
+     * 扫描不到残留英文就回一句「当前屏幕上没发现残留英文」，
+     * 玩家明明关着模组却看到「已经翻译好了」，非常误导。
+     */
+    private static boolean translationDisabled(Minecraft client) {
+        TongyongfanyiClient mod = getInstance();
+        if (mod != null && mod.config != null && !mod.config.enabled) {
+            chatFeedback(client, I18n.t("key.disabled"));
+            return true;
+        }
+        return false;
+    }
+
     /** 真正切换：状态 + 聊天重排 + 设置页按钮同步 + 提示 */
     private static void applyToggle(Minecraft client) {
         TongyongfanyiClient mod = getInstance();
-        if (mod == null || mod.translationManager == null) {
+        if (mod == null || mod.translationManager == null || translationDisabled(client)) {
             return;
         }
         boolean original = mod.translationManager.toggleShowOriginal();
@@ -1026,7 +1053,7 @@ public class TongyongfanyiClient implements ClientModInitializer {
     /** 真正执行：鼠标指着文字就重译那一条，否则退回批量扫描 */
     private static void applyRescan(Minecraft client) {
         TongyongfanyiClient mod = getInstance();
-        if (mod == null || mod.translationManager == null) {
+        if (mod == null || mod.translationManager == null || translationDisabled(client)) {
             return;
         }
         // 没有打开界面时鼠标被锁定在准星上，坐标没有「指向」意义，直接走批量扫描
@@ -1071,7 +1098,7 @@ public class TongyongfanyiClient implements ClientModInitializer {
      */
     private static void applyForce(Minecraft client) {
         TongyongfanyiClient mod = getInstance();
-        if (mod == null || mod.translationManager == null) {
+        if (mod == null || mod.translationManager == null || translationDisabled(client)) {
             return;
         }
         double[] pos = (client != null && client.gui != null && client.gui.screen() != null)
